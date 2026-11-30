@@ -92,6 +92,7 @@ jobs:
           DATABASE_URL: postgresql://akma_test:test_password@127.0.0.1:5432/akma_test_db
           AKMA_TEST_TRANSPORT: mock
           AKMA_VISUAL_BASE_URL: http://127.0.0.1:34591
+          ADMIN_SESSION_SECRET: deterministic-ci-session-secret-not-for-production
         run: |
           CHROME_PATH="$(command -v google-chrome || command -v chromium || true)"
           test -n "$CHROME_PATH" || { echo 'Chrome is required for responsive visual review'; exit 1; }
@@ -104,7 +105,7 @@ jobs:
             sleep 1
           done
           curl --silent --fail http://127.0.0.1:34591/api/health | grep -q '"database":"connected"'
-          node scripts/capture-visual-qa.mjs
+          node --import tsx scripts/capture-visual-qa.mjs
 
       - name: Preserve responsive screenshots for review
         if: always() && github.event_name == 'pull_request'
