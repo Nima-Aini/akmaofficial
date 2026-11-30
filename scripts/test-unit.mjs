@@ -13,7 +13,7 @@ import { productListing, productStructuredData, retailProductListing, torobApiPr
 import { parseTorobQuery, torobResponse } from "../src/lib/torob/api.ts";
 import { verifyTorobJwt } from "../src/lib/torob/auth.ts";
 import { inspectProductHtml } from "../src/lib/torob/html.ts";
-import { sendTorobWebhook } from "../src/lib/torob/webhook.ts";
+import { sendTorobWebhook } from "../src/lib/torob/webhook-transport.ts";
 import { torobTestToken } from "./torob-test-token.mjs";
 import { containsTelephoneOrderAction, safePurchaseHref } from "../src/lib/phone-order.ts";
 import { applyRichTextMark, normalizeRichTextValue, replaceRichTextPlainText, richTextToPlainText, sanitizeRichTextMap, sanitizeTextColor } from "../src/lib/rich-text.ts";

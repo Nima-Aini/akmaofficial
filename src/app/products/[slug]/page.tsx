@@ -53,7 +53,7 @@ export async function generateMetadata({ params, searchParams }: ProductPageProp
     title: `${product.name} | آکما`,
     description: product.subtitle || product.description.slice(0, 160),
     alternates: { canonical },
-    robots: listing?.eligible ? undefined : { index: false, follow: true },
+    robots: mode === "retail" || listing?.eligible ? undefined : { index: false, follow: true },
     openGraph: {
       type: "website",
       title: product.name,
