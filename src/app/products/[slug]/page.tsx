@@ -1,6 +1,6 @@
 import Link from "next/link";
 import type { Metadata } from "next";
-import { notFound, redirect } from "next/navigation";
+import { notFound, permanentRedirect, redirect } from "next/navigation";
 import {
   ArrowLeft,
   BadgeCheck,
@@ -24,17 +24,19 @@ import { ProductModeProvider } from "@/context/product-mode-context";
 import { getProductImages } from "@/lib/product-media";
 import { RichText } from "@/components/rich-text";
 import { WholesaleOnly } from "@/components/wholesale-only";
-import { retailProductListing } from "@/lib/torob-product";
+import { productListing, productStructuredData, storefrontOffer, torobMeta, torobProductUrl } from "@/lib/torob-product";
+import { TOROB_ORIGIN, type SaleMode } from "@/lib/torob/config";
+import type { ProductRow } from "@/db/schema";
+import { pool } from "@/db";
 
 type ProductPageProps = {
   params: Promise<{ slug: string }>;
   searchParams: Promise<{ mode?: string }>;
 };
 
-function absoluteUrl(path: string): string {
-  const siteUrl = "https://akmaofficial.ir";
-  if (/^https?:\/\//i.test(path)) return path;
-  return `${siteUrl}${path.startsWith("/") ? "" : "/"}${path}`;
+function resolveMode(product: ProductRow, requestedMode?: string): SaleMode {
+  if (requestedMode === "wholesale" && product.isWholesale) return "wholesale";
+  return product.isRetail ? "retail" : "wholesale";
 }
 
 export async function generateMetadata({ params, searchParams }: ProductPageProps): Promise<Metadata> {
@@ -42,15 +44,16 @@ export async function generateMetadata({ params, searchParams }: ProductPageProp
   const product = await getProductBySlug(slug);
   if (!product || !product.active) return {};
 
-  const listing = (await searchParams).mode === "wholesale" ? null : retailProductListing(product);
-  const image = listing?.image ?? absoluteUrl(getProductImages(product, "wholesale")[0]);
-  const canonical = retailProductListing(product)?.url ?? `/products/${encodeURIComponent(product.slug)}?mode=wholesale`;
+  const mode = resolveMode(product, (await searchParams).mode);
+  const listing = productListing(product, mode);
+  const image = listing?.image ?? new URL(getProductImages(product, mode)[0], TOROB_ORIGIN).href;
+  const canonical = torobProductUrl(product.slug, mode);
 
   return {
     title: `${product.name} | آکما`,
     description: product.subtitle || product.description.slice(0, 160),
     alternates: { canonical },
-    robots: listing ? undefined : { index: false, follow: true },
+    robots: listing?.eligible ? undefined : { index: false, follow: true },
     openGraph: {
       type: "website",
       title: product.name,
@@ -58,14 +61,7 @@ export async function generateMetadata({ params, searchParams }: ProductPageProp
       url: canonical,
       images: [{ url: image, alt: product.name }],
     },
-    other: listing ? {
-      product_id: listing.id,
-      product_name: listing.name,
-      product_price: String(listing.price),
-      // Equal to the current price means there is no discount; never invent one.
-      product_old_price: String(listing.oldPrice ?? listing.price),
-      availability: listing.available ? "instock" : "outofstock",
-    } : {},
+    other: listing?.eligible ? torobMeta(listing) : {},
   };
 }
 
@@ -80,20 +76,27 @@ export default async function ProductPage({
     getSettings(),
     getActiveProducts(),
   ]);
+  if (!product && pool) {
+    const { rows } = await pool.query<{ slug: string; is_retail: boolean; is_wholesale: boolean }>(`
+      SELECT p.slug, p.is_retail, p.is_wholesale FROM products p
+      WHERE p.active AND p.id = (
+        SELECT min(product_id) FROM torob_slug_history WHERE slug = $1 HAVING count(*) = 1
+      )`, [slug]);
+    const alias = rows[0];
+    if (alias && (alias.is_retail || alias.is_wholesale)) {
+      const aliasMode = (requestedMode === "wholesale" && alias.is_wholesale) || !alias.is_retail ? "wholesale" : "retail";
+      permanentRedirect(`/products/${encodeURIComponent(alias.slug)}?mode=${aliasMode}`);
+    }
+  }
   if (!product || !product.active) notFound();
   if (!product.isRetail && !product.isWholesale) notFound();
-  const mode = requestedMode === "wholesale" ? "wholesale" : "retail";
-  if ((mode === "wholesale" && !product.isWholesale) || (mode === "retail" && !product.isRetail)) {
-    redirect(`/products/${encodeURIComponent(product.slug)}?mode=${product.isRetail ? "retail" : "wholesale"}`);
+  const mode = resolveMode(product, requestedMode);
+  if ((requestedMode === "wholesale" && mode !== "wholesale") ||
+      (requestedMode !== "wholesale" && mode !== "retail")) {
+    redirect(`/products/${encodeURIComponent(product.slug)}?mode=${mode}`);
   }
-  const retailListing = mode === "retail" ? retailProductListing(product) : null;
-  const structuredData = retailListing ? {
-    "@context": "https://schema.org", "@type": "Product", name: retailListing.name,
-    description: product.description || product.subtitle,
-    image: [retailListing.image], sku: retailListing.id, url: retailListing.url,
-    offers: { "@type": "Offer", url: retailListing.url, price: retailListing.price * 10,
-      priceCurrency: "IRR", availability: retailListing.available ? "https://schema.org/InStock" : "https://schema.org/OutOfStock" },
-  } : null;
+  const structuredData = productStructuredData(product, mode);
+  const offer = storefrontOffer(product, mode);
 
   const contact = { ...DEFAULT_CONTACT, ...(s.contact as Partial<ContactSettings>) };
   const phone = contact.phones[0] ?? "09033253065";
@@ -109,7 +112,8 @@ export default async function ProductPage({
     .filter(Boolean);
 
   return (
-    <div className="mx-auto max-w-7xl px-5 py-10 lg:px-8">
+    <div className="product-detail mx-auto max-w-7xl px-5 py-10 lg:px-8">
+      <noscript><style>{".product-detail .reveal{opacity:1;transform:none}"}</style></noscript>
       {structuredData && <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData).replace(/</g, "\\u003c") }} />}
       {/* breadcrumb */}
       <nav className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
@@ -155,13 +159,13 @@ export default async function ProductPage({
           <Reveal delay={80}>
             <div className="card mt-7 p-6 space-y-6">
               <div className="flex flex-wrap items-center justify-end gap-4">
-                {product.inStock ? (
+                {offer.available ? (
                   <span className="flex items-center gap-1.5 rounded-full bg-emerald-400/10 px-4 py-2 text-xs font-bold text-emerald-600">
                     <PackageCheck size={15} /> موجود — آماده ارسال فوری
                   </span>
                 ) : (
                   <span className="flex items-center gap-1.5 rounded-full bg-rose-400/10 px-4 py-2 text-xs font-bold text-rose-500">
-                    <PackageX size={15} /> برای استعلام موجودی تماس بگیرید
+                    <PackageX size={15} /> ناموجود
                   </span>
                 )}
               </div>

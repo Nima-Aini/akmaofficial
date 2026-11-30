@@ -16,7 +16,10 @@ import { RichText } from "@/components/rich-text";
 import { PRODUCT_GLASS_OVERLAY_CLASS } from "@/components/product-card";
 import { getTextRegionContentWidthClass, getTextRegionLayoutClass } from "@/lib/text-region";
 
+import { defaultTorobPublication, type TorobPublication } from "@/lib/torob/config";
+
 export type AdminProduct = {
+  torobPublication?: TorobPublication;
   id: number;
   name: string;
   slug: string;
@@ -316,6 +319,22 @@ export function ProductsSection({
               />
 
               <RichTextEditor label="برچسب محصول" value={editing.badge} richValue={editing.textFormatting?.badge} onChange={(plain, rich) => patchRichText("badge", plain, rich)} placeholder="مثلاً پرفروش" />
+
+              <div className="space-y-3 rounded-2xl border border-line bg-surface/50 p-4">
+                <h5 className="text-sm font-black text-ink">اتصال به ترب</h5>
+                <Toggle label="نمایش در ترب" checked={(editing.torobPublication ?? defaultTorobPublication).enabled}
+                  onChange={(enabled) => patch({ torobPublication: { ...(editing.torobPublication ?? defaultTorobPublication), enabled } })} />
+                <Toggle label="نمایش نسخه تکی در ترب" checked={(editing.torobPublication ?? defaultTorobPublication).retail}
+                  onChange={(retail) => patch({ torobPublication: { ...(editing.torobPublication ?? defaultTorobPublication), retail } })} />
+                <Toggle label="نمایش نسخه عمده در ترب" checked={(editing.torobPublication ?? defaultTorobPublication).wholesale}
+                  onChange={(wholesale) => patch({ torobPublication: { ...(editing.torobPublication ?? defaultTorobPublication), wholesale } })} />
+                <p className="text-xs text-muted">نسخه عمده با قیمت حداقل سفارش و تصویر مخصوص بسته نمایش داده می‌شود.</p>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {([["title", "عنوان مخصوص ترب"], ["description", "توضیح کوتاه مخصوص ترب"], ["guarantee", "گارانتی"], ["category", "دسته‌بندی مخصوص ترب"]] as const)
+                    .map(([key, label]) => <Field key={key} label={label + " (اختیاری)"} value={editing.torobPublication?.[key] ?? ""}
+                      onChange={(value) => patch({ torobPublication: { ...(editing.torobPublication ?? defaultTorobPublication), [key]: value } })} />)}
+                </div>
+              </div>
 
               <div className="rounded-2xl border border-line bg-surface/50 p-4 space-y-4">
                 <h5 className="text-sm font-black text-ink">فروش تکی</h5>

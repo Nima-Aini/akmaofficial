@@ -1,4 +1,5 @@
 import type { MetadataRoute } from "next";
+import { productListing } from "@/lib/torob-product";
 import { getActiveProducts } from "@/lib/store";
 import { getPublishedBlogPosts } from "@/lib/content-store";
 
@@ -16,11 +17,14 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
       changeFrequency: path === "" ? ("daily" as const) : ("weekly" as const),
       priority: path === "" ? 1 : 0.8,
     })),
-    ...products.filter((product) => product.isRetail).map((product) => ({
-      url: `${siteUrl}/products/${encodeURIComponent(product.slug)}?mode=retail`,
-      lastModified: product.createdAt,
-      changeFrequency: "weekly" as const,
-      priority: 0.9,
+    ...products.flatMap((product) => (["retail", "wholesale"] as const).flatMap((mode) => {
+      const listing = productListing(product, mode);
+      return listing?.eligible ? [{
+        url: listing.url,
+        lastModified: product.updatedAt ?? product.createdAt,
+        changeFrequency: "weekly" as const,
+        priority: 0.9,
+      }] : [];
     })),
     ...posts.map((post) => ({
       url: `${siteUrl}/blog/${encodeURIComponent(post.slug)}`,
