@@ -5,6 +5,7 @@ import path from "node:path";
 import pg from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
+import { torobTestToken } from "./torob-test-token.mjs";
 
 const TEST_DATABASE_NAME = "akma_test_db";
 const ALLOWED_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
@@ -40,6 +41,14 @@ const { createCustomerToken, sendCustomerOtp } = await import("../src/lib/custom
 const { createSessionToken, hashPassword } = await import("../src/lib/auth.ts");
 const { getAllProducts, saveSetting } = await import("../src/lib/store.ts");
 const { pool: appPool } = await import("../src/db/index.ts");
+const { handleTorobRequest } = await import("../src/lib/torob/http.ts");
+const { verifyTorobJwt } = await import("../src/lib/torob/auth.ts");
+const { inspectProductHtml } = await import("../src/lib/torob/html.ts");
+const { dispatchTorobBatch } = await import("../src/lib/torob/webhook.ts");
+process.env.TOROB_API_ENABLED = "true";
+process.env.TOROB_JWT_AUDIENCE = "akmaofficial.ir";
+process.env.TOROB_WEBHOOK_ENABLED = "false";
+delete process.env.TOROB_WEBHOOK_TOKEN;
 const pool = new pg.Pool({ connectionString: dbUrl, max: 12 });
 const db = drizzle(pool);
 const port = Number(process.env.AKMA_TEST_SERVER_PORT || 3001);
@@ -58,7 +67,8 @@ async function migrate() {
   for (const file of (await readdir(dir)).filter((f) => f.endsWith(".sql")).sort()) await pool.query(await readFile(path.join(dir, file), "utf8"));
 }
 async function reset() {
-  await pool.query("TRUNCATE TABLE sms_notifications, payment_attempts, orders, customer_users, customer_otps, admin_users, cart_product_suggestions_by_mode, cart_product_suggestions, blog_posts, settings, products RESTART IDENTITY CASCADE");
+  await pool.query("UPDATE torob_status SET api_enabled=true, last_authenticated_at=NULL, last_response_at=NULL, last_accepted_at=NULL, next_dispatch_at=NULL");
+  await pool.query("TRUNCATE TABLE torob_admin_audit, torob_outbox, torob_slug_history, sms_notifications, payment_attempts, orders, customer_users, customer_otps, admin_users, cart_product_suggestions_by_mode, cart_product_suggestions, blog_posts, settings, products RESTART IDENTITY CASCADE");
 }
 async function startServer() {
   server = spawn(process.execPath, ["node_modules/next/dist/bin/next", "dev", "-p", String(port), "-H", "127.0.0.1"], {
@@ -648,6 +658,152 @@ try {
     await runWorker("true");
     const claimed = (await db.select().from(paymentAttempts).where(eq(paymentAttempts.id, oldAttempt.id)))[0];
     assert.ok(claimed.updatedAt.getTime() > oldDate.getTime(), "opt-in reconciliation did not claim pending attempt");
+  });
+
+  const torobAdmin = "/api/admin/torob";
+  const adminCookie = `akma_admin_session=${createSessionToken(admin.username)}`;
+  const itemKey = `${product.id}:retail`;
+  const job = async () => (await pool.query("SELECT * FROM torob_outbox WHERE product_id = $1 AND mode = 'retail'", [product.id])).rows[0];
+
+  await test("Torob rejects unauthenticated HTTP access and honors test EdDSA JWT through the production handler", async () => {
+    const method = { method: "POST", headers: { "Content-Type": "application/json" }, body: '{"page":1,"sort":"date_added_desc"}' };
+    const endpoint = "/torob_api/v3/products";
+    const unauthenticated = await fetch(baseUrl + endpoint, method);
+    assert.equal(unauthenticated.status, 401);
+    assert.equal(unauthenticated.headers.get("cache-control"), "private, no-store");
+    const { key, headers } = torobTestToken();
+    headers.set("Content-Type", "application/json");
+    headers.set("X-Forwarded-Host", "untrusted.example");
+    const invalidRealRoute = await fetch(baseUrl + endpoint, { ...method, headers });
+    assert.equal(invalidRealRoute.status, 401);
+    const invoke = (body) => handleTorobRequest(
+      new Request(baseUrl + endpoint, { method: "POST", headers, body }),
+      (incoming) => verifyTorobJwt(incoming, key),
+    );
+    const invalid = await invoke("{");
+    assert.equal(invalid.status, 400);
+    const input = JSON.stringify({ page_uniques: [String(product.id), "missing"] });
+    const response = await invoke(input);
+    assert.equal(response.status, 200, await response.clone().text());
+    const { products: items } = await response.json();
+    assert.equal(items.length, 1);
+    assert.equal(items[0].availability, true);
+    assert.equal(items[0].current_price, product.retailPrice);
+    const status = (await pool.query("SELECT * FROM torob_status")).rows[0];
+    assert.ok(status.last_authenticated_at);
+    assert.ok(status.last_response_at);
+  });
+
+  await test("Torob admin gates diagnostics and queues audited, explicitly confirmed bulk operations", async () => {
+    assert.equal((await fetch(baseUrl + torobAdmin)).status, 401);
+    assert.equal((await post(torobAdmin, { action: "queue-all", confirmed: true })).status, 401);
+    assert.equal((await post(torobAdmin, { action: "exclude", keys: [itemKey] }, adminCookie)).status, 400);
+    const result = await fetch(`${baseUrl}${torobAdmin}?q=${encodeURIComponent(product.name)}&filter=retail`, { headers: { Cookie: adminCookie } });
+    assert.equal(result.status, 200, await result.clone().text());
+    const dashboard = await result.json();
+    assert.ok(dashboard.items.some((item) => item.key === itemKey && item.eligible));
+    assert.equal(dashboard.webhookReady, false);
+    assert.equal(dashboard.counts.eligible, dashboard.counts.available + dashboard.counts.unavailable);
+    const diagnostic = await fetch(`${baseUrl}${torobAdmin}?item=${itemKey}`, { headers: { Cookie: adminCookie } });
+    assert.equal(diagnostic.status, 200);
+    const diag = await diagnostic.json();
+    assert.equal(diag.metadata.availability, "instock");
+    assert.equal(diag.api.current_price * 10, diag.structuredData.offers.price);
+    assert.equal((await post(torobAdmin, { action: "exclude", keys: [itemKey], confirmed: true }, adminCookie)).status, 200);
+    assert.equal((await job()).state, "removed");
+    assert.equal((await post(torobAdmin, { action: "publish", keys: [itemKey], confirmed: true }, adminCookie)).status, 200);
+    assert.equal((await job()).state, "queued");
+    assert.equal((await pool.query("SELECT count(*) FROM torob_admin_audit WHERE actor = $1 AND action IN ('exclude','publish')", [admin.username])).rows[0].count, "2");
+    const localCheck = await fetch(`${baseUrl}${torobAdmin}?check=api`, { headers: { Cookie: adminCookie } });
+    assert.equal((await localCheck.json()).valid, true);
+  });
+
+  await test("PostgreSQL atomically records Torob product changes, updated timestamp, rename and deletion", async () => {
+    const testSlug = "torob-test-legacy";
+    const [temp] = await db.insert(products).values({
+      name: "نمونه موقت ترب", slug: testSlug, price: 1200, retailPrice: 1200, images: ["/images/redesign/cat-foam.jpg"],
+    }).returning();
+    const event = async () => (await pool.query("SELECT * FROM torob_outbox WHERE product_id = $1", [temp.id])).rows;
+    assert.equal((await event()).length, 1);
+    const generation = Number((await event())[0].generation);
+    for (const change of [
+      { retailPrice: 1900 }, { retailImages: ["/images/redesign/cat-foam.jpg"] }, { inStock: false },
+    ]) await db.update(products).set(change).where(eq(products.id, temp.id));
+    assert.equal(Number((await event())[0].generation), generation + 3);
+    const [changed] = await db.update(products).set({ slug: "torob-test-current" }).where(eq(products.id, temp.id)).returning();
+    assert.ok(changed.updatedAt.getTime() >= temp.updatedAt.getTime());
+    const old = await fetch(`${baseUrl}/products/${testSlug}?mode=retail`, { redirect: "manual" });
+    assert.equal(old.status, 308);
+    assert.equal(old.headers.get("location"), "/products/torob-test-current?mode=retail");
+    const html = await (await fetch(`${baseUrl}/products/${changed.slug}?mode=retail`)).text();
+    const report = inspectProductHtml(html, { availability: "outofstock", product_id: String(temp.id), product_price: "1900" });
+    assert.deepEqual(report.mismatches, []);
+    assert.equal(report.structuredProducts[0].offers.availability, "https://schema.org/OutOfStock");
+    await db.delete(products).where(eq(products.id, temp.id));
+    assert.equal((await event())[0].state, "removed");
+    const gone = await fetch(`${baseUrl}/products/${changed.slug}`);
+    assert.equal(gone.status, 404);
+  });
+
+  await test("Wholesale crawler tags, visible total, images and canonical match its minimum checkout amount", async () => {
+    await db.update(products).set({
+      isWholesale: true, wholesaleImages: ["/images/redesign/cat-foam.jpg"], wholesalePrice: 100000,
+      wholesalePackSize: 10, wholesaleMinPackQty: 2, wholesaleTiers: [{ minQty: 2, price: 85000 }],
+      torobPublication: { enabled: true, retail: true, wholesale: true },
+    }).where(eq(products.id, product.id));
+    const html = await (await fetch(`${baseUrl}/products/${product.slug}?mode=wholesale`, { headers: { "User-Agent": "GenericCrawler/1.0" } })).text();
+    const report = inspectProductHtml(html, { availability: "instock", product_id: `${product.id}_wholesale`, product_price: "170000" });
+    assert.deepEqual(report.mismatches, []);
+    assert.equal(report.canonical, `https://akmaofficial.ir/products/${product.slug}?mode=wholesale`);
+    assert.equal(report.structuredProducts[0].offers.price, 1700000);
+    assert.match(html, /۱۷۰[٬،]۰۰۰/);
+    assert.match(html, /<noscript>/);
+  });
+
+  await test("Torob webhook claims once, recovers dispatch after restart, rate-limits, retries and accepts", async () => {
+    const fakeWebhook = (status, data, headers) => async () => new Response(JSON.stringify(data), { status, headers });
+    const unblock = () => pool.query("UPDATE torob_status SET next_dispatch_at = NULL");
+    const due = () => pool.query("UPDATE torob_outbox SET next_attempt_at = now() - interval '1 second' WHERE state IN ('retry','dispatching')");
+    await pool.query("UPDATE torob_outbox SET state = 'accepted' WHERE product_id <> $1 AND state = 'queued'", [product.id]);
+    await pool.query("UPDATE torob_outbox SET state='dispatching', next_attempt_at = now() - interval '1 second' WHERE product_id=$1", [product.id]);
+
+    try {
+      delete process.env.TOROB_WEBHOOK_TOKEN;
+      process.env.TOROB_WEBHOOK_ENABLED = "true";
+      assert.equal(await dispatchTorobBatch(async () => assert.fail()), 0);
+      process.env.TOROB_WEBHOOK_TOKEN = "irrelevant-test-token";
+      process.env.TOROB_WEBHOOK_ENABLED = "false";
+      assert.equal(await dispatchTorobBatch(async () => assert.fail()), 0);
+      process.env.TOROB_WEBHOOK_ENABLED = "true";
+      await unblock();
+      let requests = 0;
+      const timeout = async () => {
+        requests++;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return new Response("{}", { status: 429, headers: { "Retry-After": "2" } });
+      };
+      await Promise.all([dispatchTorobBatch(timeout), dispatchTorobBatch(timeout)]);
+      assert.equal(requests, 1);
+      const retry = await job();
+      assert.equal(retry.state, "retry");
+      assert.equal(retry.attempts, 1);
+      assert.equal(retry.last_error, "http_429");
+      assert.ok(retry.next_attempt_at.getTime() > Date.now());
+      await due();
+      assert.equal(await dispatchTorobBatch(async () => assert.fail()), 0);
+      await unblock();
+      await dispatchTorobBatch(fakeWebhook(401, {}));
+      assert.equal((await job()).state, "failed");
+      assert.equal((await post(torobAdmin, { action: "retry", confirmed: true }, adminCookie)).status, 200);
+      assert.equal((await job()).state, "queued");
+      await unblock();
+      await dispatchTorobBatch(fakeWebhook(200, { message: "success" }));
+      assert.equal((await job()).state, "accepted");
+      assert.ok((await pool.query("SELECT last_accepted_at FROM torob_status")).rows[0].last_accepted_at);
+    } finally {
+      delete process.env.TOROB_WEBHOOK_TOKEN;
+      delete process.env.TOROB_WEBHOOK_ENABLED;
+    }
   });
 
   await test("application writes prove no memory fallback", async () => {

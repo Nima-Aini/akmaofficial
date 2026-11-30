@@ -4,7 +4,7 @@ import { normalizePhone, toEnDigits } from "@/lib/format";
 import { getCurrentCustomer } from "@/lib/customer-auth";
 import { startPaidCheckout } from "@/lib/paid-checkout";
 import type { OrderItem } from "@/db/schema";
-import { getWholesalePackConfig, isPositiveSafeInteger } from "@/lib/pricing";
+import { getWholesalePackConfig, hasPositiveProductPrice, isPositiveSafeInteger } from "@/lib/pricing";
 import { getProductImages } from "@/lib/product-media";
 
 export const dynamic = "force-dynamic";
@@ -137,6 +137,9 @@ export async function POST(req: NextRequest) {
 
       // Compute trusted unit price strictly server-side
       const pricing = calculateProductPricing(product, qty, itemMode);
+      if (!hasPositiveProductPrice(pricing)) {
+        return NextResponse.json({ error: `قیمت خرید «${product.name}» معتبر نیست.` }, { status: 409 });
+      }
       const pack = getWholesalePackConfig(product);
       const productImages = getProductImages(product, itemMode);
       const retailUnitLabel = product.retailUnitLabel?.trim() || "عدد";

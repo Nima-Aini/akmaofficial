@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { Check, Minus, Plus, ShoppingBag, Building2, User } from "lucide-react";
 import { useCart } from "@/context/cart-context";
 import { formatPrice, toFa } from "@/lib/format";
-import { getProductPricePresentation, getWholesalePackConfig } from "@/lib/pricing";
+import { getProductPricePresentation, getWholesalePackConfig, hasPositiveProductPrice } from "@/lib/pricing";
 import type { ProductRow } from "@/db/schema";
 import { useProductMode } from "@/context/product-mode-context";
 import { usePathname, useRouter } from "next/navigation";
@@ -36,7 +36,11 @@ export function AddToCartButton({
 
   const pricing = getProductPricePresentation(product, qty, mode);
 
+  const canAdd = product.inStock && hasPositiveProductPrice(pricing) &&
+    (mode !== "wholesale" || product.wholesalePackSize == null || pack.configured);
+
   const handleAdd = () => {
+    if (!canAdd) return;
     addItem(
       {
         id: product.id,
@@ -162,7 +166,7 @@ export function AddToCartButton({
         <button
           type="button"
           onClick={handleAdd}
-          disabled={!product.inStock}
+          disabled={!canAdd}
           className={`flex-1 inline-flex items-center justify-center gap-2 rounded-full bg-[#8E111E] hover:bg-[#720C17] text-white shadow-md shadow-[#8E111E]/20 ${btnClasses} transition-all active:scale-95 disabled:opacity-50`}
         >
           {added ? (
@@ -170,7 +174,7 @@ export function AddToCartButton({
               <Check size={16} className="text-emerald-300" />
               به سبد خرید اضافه شد!
             </>
-          ) : product.inStock ? (
+          ) : canAdd ? (
             <>
               <ShoppingBag size={16} />
               {showQty

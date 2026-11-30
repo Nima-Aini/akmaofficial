@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createSessionToken } from "../src/lib/auth.ts";
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -31,6 +32,8 @@ async function waitForPort() {
 }
 
 async function capture(port, name, url, width) {
+  const admin = name === "torob-admin";
+  const noJavaScript = name === "retail-detail-no-js";
   const target = await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" });
   if (!target.ok) throw new Error(`Could not open Chrome tab: ${target.status}`);
   const { id: tabId, webSocketDebuggerUrl } = await target.json();
@@ -60,20 +63,47 @@ async function capture(port, name, url, width) {
     await send("Runtime.enable");
     await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 768 });
     await send("Emulation.setScrollbarsHidden", { hidden: true });
-    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    if (admin) {
+      assert.ok(process.env.ADMIN_SESSION_SECRET, "The isolated visual server needs the test session secret.");
+      await send("Network.setCookie", {
+        name: "akma_admin_session", value: createSessionToken("ci_admin"), url: baseUrl,
+      });
+    } else if (noJavaScript) {
+      await send("Emulation.setScriptExecutionDisabled", { value: true });
+    } else {
+      await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    }
     const navigation = await send("Page.navigate", { url });
     assert.ok(!navigation.errorText, `${name}: navigation failed: ${navigation.errorText}`);
     // The isolated database contains 13 catalog items and 8 featured retail items.
     // Wait for the streamed page to finish before measuring full-page height.
     const expectedCards = name.includes("catalog") ? 13 : name === "home" ? 8 : 0;
+    const ready = (page) => page?.ready !== "loading" && page?.url === url && page.bodyChars > 100 &&
+      page.cards >= expectedCards && (admin ? page.adminTable :
+        noJavaScript ? page.gallery > 0 && page.visibleProduct :
+          name === "home" || page.cards > 0 || page.gallery > 0);
     let page;
     for (let attempt = 0; attempt < 300; attempt++) {
-      const response = await send("Runtime.evaluate", { expression: `({ready:document.readyState,url:location.href,bodyChars:document.body?.innerText.length ?? 0,width:innerWidth,scrollWidth:document.documentElement.scrollWidth,cards:document.querySelectorAll('[data-responsive-product-media]').length,gallery:document.querySelectorAll('[data-responsive-product-gallery]').length})`, returnByValue: true });
+      const response = await send("Runtime.evaluate", { expression: `(() => {
+        const adminTable = !!document.querySelector('input[aria-label="جستجوی محصولات ترب"]');
+        if (${admin} && !adminTable) {
+          const tab = [...document.querySelectorAll("button")].find((button) => button.innerText.trim() === "اتصال به ترب");
+          tab?.click();
+        }
+        const reveals = [...document.querySelectorAll(".product-detail .reveal")];
+        return {
+          ready: document.readyState, url: location.href, bodyChars: document.body?.innerText.length ?? 0,
+          width: innerWidth, scrollWidth: document.documentElement.scrollWidth,
+          cards: document.querySelectorAll("[data-responsive-product-media]").length,
+          gallery: document.querySelectorAll("[data-responsive-product-gallery]").length,
+          adminTable, visibleProduct: reveals.length > 0 && reveals.every((element) => getComputedStyle(element).opacity === "1"),
+        };
+      })()`, returnByValue: true });
       page = response.result?.value;
-      if (page?.ready !== "loading" && page?.url === url && page.bodyChars > 100 && page.cards >= expectedCards && (name === "home" || page.cards > 0 || page.gallery > 0)) break;
+      if (ready(page)) break;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
-    assert.ok(page?.ready !== "loading" && page?.url === url && page.bodyChars > 100, `${name}: page content did not load (${JSON.stringify(page)})`);
+    assert.ok(ready(page), `${name}: page content did not load (${JSON.stringify(page)})`);
     assert.ok(page.cards >= expectedCards, `${name}: streamed product cards incomplete (${page.cards}/${expectedCards})`);
     assert.equal(page.width, width, `${name}: viewport width mismatch`);
     assert.ok(page.scrollWidth <= width + 2, `${name}: horizontal overflow (${page.scrollWidth}px at ${width}px)`);
@@ -102,6 +132,8 @@ try {
   for (const width of [360, 390, 430, 768, 1024, 1440]) {
     for (const [name, route] of pages) await capture(port, name, `${baseUrl}${route}`, width);
     if (width === 390 || width === 1440) {
+      await capture(port, "torob-admin", `${baseUrl}/akma-secret-admin`, width);
+      await capture(port, "retail-detail-no-js", `${baseUrl}/products/foam-cleaner-retail?mode=retail`, width);
       for (const mode of ["retail", "wholesale"]) {
         await capture(port, `${mode}-detail`, `${baseUrl}/products/foam-cleaner-retail?mode=${mode}`, width);
       }

@@ -13,6 +13,8 @@ import type { TextRegionPosition } from "@/lib/text-region";
 import type { ImageFocalPoint } from "@/lib/responsive-image";
 import type { RichTextMap, RichTextValue } from "@/lib/rich-text";
 
+import { defaultTorobPublication, type TorobPublication } from "@/lib/torob/config";
+
 export type WholesaleTier = {
   minQty: number;
   price: number;
@@ -63,6 +65,8 @@ export const products = pgTable("products", {
   wholesaleFeaturedOrder: integer("wholesale_featured_order").notNull().default(0),
   sortOrder: integer("sort_order").notNull().default(0),
   active: boolean("active").notNull().default(true),
+  torobPublication: jsonb("torob_publication").$type<TorobPublication>().notNull().default(defaultTorobPublication),
+  updatedAt: timestamp("updated_at", { withTimezone: true }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 

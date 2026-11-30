@@ -1,3 +1,4 @@
+import { defaultTorobPublication, sanitizeTorobPublication, type TorobPublication } from "./torob/config";
 /**
  * Akma Official - Primary Data & Settings Store
  * Interacts with PostgreSQL database when DATABASE_URL is set.
@@ -104,6 +105,8 @@ export function getMemoryStore() {
       sortOrder: p.sortOrder,
       active: true,
       createdAt: new Date(),
+      updatedAt: null,
+      torobPublication: defaultTorobPublication,
     }));
   }
   if (!globalForStore.__memoryOrders) {
@@ -372,6 +375,7 @@ export async function getProductBySlug(slug: string): Promise<ProductRow | null>
 }
 
 export type ProductInput = {
+  torobPublication?: TorobPublication;
   name: string;
   slug: string;
   subtitle: string;
@@ -442,6 +446,8 @@ export async function createProduct(input: ProductInput): Promise<ProductRow> {
   const newRow: ProductRow = {
     id: nextId,
     ...input,
+    torobPublication: input.torobPublication ?? defaultTorobPublication,
+    updatedAt: new Date(),
     createdAt: new Date(),
   };
   memStore.products.push(newRow);
@@ -538,6 +544,7 @@ export function sanitizeProduct(body: Record<string, unknown>): ProductInput {
   const wholesalePrice = body.wholesalePrice !== undefined ? Math.max(0, Number(body.wholesalePrice) || 0) : price;
 
   return {
+    ...(body.torobPublication === undefined ? {} : { torobPublication: sanitizeTorobPublication(body.torobPublication) }),
     name,
     slug: str(body.slug) ? slugify(str(body.slug)) : slugify(name),
     subtitle: str(body.subtitle),

@@ -17,6 +17,7 @@ import {
   Newspaper,
   LayoutGrid,
   Gem,
+  RefreshCw,
 } from "lucide-react";
 import {
   ContactSection,
@@ -33,10 +34,13 @@ import { CartSuggestionsSection } from "./cart-suggestions-section";
 import { BlogSection } from "./blog-section";
 import { BrandingSection } from "./branding-section";
 
+import { TorobSection } from "./torob-section";
+
 const TABS = [
   { key: "dashboard", label: "داشبورد", icon: Gauge },
   { key: "orders", label: "سفارش‌ها", icon: ShoppingBag },
   { key: "products", label: "محصولات", icon: Boxes },
+  { key: "torob", label: "اتصال به ترب", icon: RefreshCw },
   { key: "homepage", label: "کارت‌ها و دسته‌ها (صفحه اول)", icon: LayoutGrid },
   { key: "suggestions", label: "پیشنهادات سبد", icon: Lightbulb },
   { key: "blog", label: "وبلاگ", icon: Newspaper },
@@ -165,6 +169,11 @@ export function AdminPanel() {
           {tab === "products" && (
             <ProductsSection products={products} setProducts={setProducts} categories={settings.categories as { key: string; label: string }[] | undefined} toast={toast} />
           )}
+          {tab === "torob" && <TorobSection toast={toast} refreshProducts={async () => {
+            const response = await fetch("/api/admin/bootstrap", { cache: "no-store" });
+            if (!response.ok) { toast("برای تازه‌سازی فهرست محصولات، پنل را دوباره باز کنید.", false); return; }
+            setProducts((await response.json()).products);
+          }} />}
           {tab === "homepage" && (
             <HomePageCardsSection settings={settings} setKey={setKey} saveKey={saveKey} saving={saving} />
           )}

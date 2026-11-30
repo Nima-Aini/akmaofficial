@@ -9,7 +9,12 @@ import { generateSecureOtp, sendMelliPattern, sendOtpSms } from "../src/lib/sms.
 import { paymentResultUrl } from "../src/lib/payment-result-url.ts";
 import { calculateProductPricing, getProductPricePresentation, getWholesalePackConfig, isPositiveSafeInteger } from "../src/lib/pricing.ts";
 import { getProductImages, getResponsiveProductImages } from "../src/lib/product-media.ts";
-import { retailProductListing } from "../src/lib/torob-product.ts";
+import { productListing, productStructuredData, retailProductListing, torobApiProduct, torobMeta } from "../src/lib/torob-product.ts";
+import { parseTorobQuery, torobResponse } from "../src/lib/torob/api.ts";
+import { verifyTorobJwt } from "../src/lib/torob/auth.ts";
+import { inspectProductHtml } from "../src/lib/torob/html.ts";
+import { sendTorobWebhook } from "../src/lib/torob/webhook-transport.ts";
+import { torobTestToken } from "./torob-test-token.mjs";
 import { containsTelephoneOrderAction, safePurchaseHref } from "../src/lib/phone-order.ts";
 import { applyRichTextMark, normalizeRichTextValue, replaceRichTextPlainText, richTextToPlainText, sanitizeRichTextMap, sanitizeTextColor } from "../src/lib/rich-text.ts";
 import {
@@ -678,6 +683,127 @@ runTest("Legacy cart migration retains separate modes of one product", () => {
     { productId: 2, mode: "invalid", quantity: 1 },
   ];
   assert.deepEqual(migrateCartItems(original).map((item) => [item.productId, item.mode, item.quantity]), [[1, "retail", 2], [1, "wholesale", 3]]);
+});
+
+runTest("Torob Ed25519 JWT rejects invalid claims, signature, version and algorithm", () => {
+  const good = torobTestToken();
+  assert.equal(verifyTorobJwt(good.headers, good.key), true);
+  assert.equal(verifyTorobJwt(good.headers), false);
+  assert.equal(verifyTorobJwt(new Headers(), good.key), false);
+  for (const options of [
+    { claims: { exp: 0 } }, { claims: { exp: undefined } }, { claims: { nbf: undefined } },
+    { claims: { nbf: Math.floor(Date.now() / 1000) + 100 } },
+    { claims: { aud: "wrong.example" } }, { claims: { aud: ["akmaofficial.ir"] } },
+    { protectedHeader: { alg: "HS256" } }, { protectedHeader: { alg: "none" } },
+    { protectedHeader: { v: 2 } }, { headerVersion: "2" }, { protectedHeader: { crit: ["extra"] } },
+  ]) {
+    const sample = torobTestToken(options);
+    sample.headers.set("X-Forwarded-Host", "wrong.example");
+    assert.equal(verifyTorobJwt(sample.headers, sample.key), false);
+  }
+});
+
+const torobProduct = {
+  id: 1, slug: "نمونه", active: true, inStock: true, isRetail: true, isWholesale: true, price: 100,
+  name: "فوم آکما", retailPrice: 250, retailOldPrice: 400, wholesalePrice: 1000,
+  wholesalePackSize: 10, wholesaleMinPackQty: 2, wholesaleTiers: [{ minQty: 2, price: 850 }],
+  images: ["/retail.webp"], wholesaleImages: ["/pack.webp"],
+  torobPublication: { enabled: true, retail: true, wholesale: true, guarantee: "گارانتی معتبر" },
+  createdAt: new Date("2026-01-01T10:00:00Z"), updatedAt: new Date("2026-05-01T20:00:00Z"),
+};
+
+runTest("Torob mapping uses the actual minimum tier and separate wholesale image and identity", () => {
+  const retail = torobApiProduct(torobProduct, "retail");
+  const wholesale = torobApiProduct(torobProduct, "wholesale");
+  assert.deepEqual([retail.page_unique, retail.current_price, retail.old_price], ["1", 250, 400]);
+  assert.match(retail.page_url, /mode=retail$/);
+  assert.deepEqual([wholesale.page_unique, wholesale.current_price, wholesale.old_price], ["1_wholesale", 1700, undefined]);
+  assert.match(wholesale.title, /2 بسته، هر بسته 10 عدد/);
+  assert.match(wholesale.page_url, /mode=wholesale$/);
+  assert.deepEqual(wholesale.image_links, ["https://akmaofficial.ir/pack.webp"]);
+  assert.deepEqual(wholesale.spec, { "تعداد بسته": 2, "تعداد در هر بسته": 10 });
+  assert.equal(productStructuredData(torobProduct, "wholesale").offers.price, 17000);
+  assert.equal(torobMeta(productListing(torobProduct, "wholesale")).product_price, "1700");
+  assert.equal(torobApiProduct({ ...torobProduct, wholesaleImages: [] }, "wholesale"), null);
+});
+
+runTest("Torob never advertises a free, unpurchasable, or excluded product", () => {
+  for (const row of [{ ...torobProduct, inStock: false }, { ...torobProduct, price: 0, retailPrice: 0 }]) {
+    const item = torobApiProduct(row, "retail");
+    assert.equal(item.availability, false);
+    assert.equal(item.current_price, 0);
+    assert.equal(item.old_price, undefined);
+    assert.equal(torobMeta(productListing(row, "retail")).availability, "outofstock");
+  }
+  assert.equal(torobApiProduct({ ...torobProduct, active: false }, "retail"), null);
+  assert.equal(torobApiProduct({ ...torobProduct, torobPublication: { enabled: false, retail: true } }, "retail"), null);
+  assert.deepEqual(torobApiProduct(torobProduct, "retail").spec, {});
+});
+
+runTest("Torob rejects ambiguous and incomplete requests and unsupported pagination parameters", () => {
+  for (const body of [null, {}, { page: 1 }, { page: 0, sort: "date_added_desc" },
+    { sort: "date_updated_desc" }, { sort: "product_id_desc", limit: 100 }, { sort: "product_id_desc", cursor: 1 },
+    { page: 1, sort: "product_id_desc" }, { page_uniques: [] }, { page_uniques: ["1"], page_urls: ["https://akmaofficial.ir"] },
+    { page_urls: ["not a public URL"] }, { page_urls: [1] }, { page_uniques: [""] }]) {
+    assert.throws(() => parseTorobQuery(body));
+  }
+});
+
+runTest("Torob returns complete deterministic page and cursor results including ties", () => {
+  const rows = Array.from({ length: 51 }, (_, i) => ({ ...torobProduct, id: i + 1, slug: `foam-${i + 1}` }));
+  const first = torobResponse(parseTorobQuery({ sort: "product_id_desc" }), rows);
+  const next = torobResponse(parseTorobQuery({ sort: "product_id_desc", cursor: first.next_cursor }), rows);
+  assert.equal(first.products.length, 100);
+  assert.equal(next.products.length, 2);
+  assert.equal(next.next_cursor, null);
+  assert.equal(new Set([...first.products, ...next.products].map((item) => item.page_unique)).size, 102);
+  assert.equal(first.products[0].page_unique, "51_wholesale");
+  const page2 = torobResponse(parseTorobQuery({ page: 2, sort: "date_added_desc" }), rows);
+  assert.equal(page2.total, 102);
+  assert.equal(page2.max_pages, 2);
+  assert.deepEqual(page2.products, next.products);
+  const updated = torobResponse(parseTorobQuery({ page: 1, sort: "date_updated_desc" }), [
+    rows[1], { ...rows[0], updatedAt: new Date("2026-05-02T00:00:00Z") },
+  ]);
+  assert.equal(updated.products[0].page_unique, "1_wholesale");
+});
+
+runTest("Torob lookup supports URL, multiple unique IDs, legacy slug, and empty deleted results", () => {
+  const rows = [torobProduct];
+  const aliases = new Map([["legacy", 1]]);
+  const items = torobResponse(parseTorobQuery({ page_urls: [
+    torobApiProduct(torobProduct, "retail").page_url, "https://akmaofficial.ir/products/legacy",
+    "https://akmaofficial.ir/products/legacy?mode=wholesale", "https://external.example/products/legacy",
+  ] }), rows, aliases).products;
+  assert.deepEqual(items.map((item) => item.page_unique), ["1", "1_wholesale"]);
+  assert.equal(torobResponse(parseTorobQuery({ page_uniques: ["1", "1_wholesale", "missing"] }), rows).total, 2);
+  assert.equal(torobResponse(parseTorobQuery({ page_uniques: ["1"] }), []).max_pages, 1);
+  assert.deepEqual(torobResponse(parseTorobQuery({ page_urls: ["https://akmaofficial.ir/products/legacy"] }), [], aliases).products, []);
+});
+
+runTest("Raw HTML parser detects duplicate availability and metadata outside head", () => {
+  const html = '<head><meta name="availability" content="instock"></head><body><meta name="availability" content="outofstock"></body>';
+  assert.deepEqual(inspectProductHtml(html, { availability: "instock" }).mismatches, ["availability"]);
+});
+
+await runAsyncTest("Torob webhook verifies acceptance payload and handles rate limits, denial and timeouts", async () => {
+  const item = { page_unique: "1", page_url: "https://akmaofficial.ir/products/foam?mode=retail" };
+  const request = (status, options) => sendTorobWebhook([item], "test-only", async (url, req) => {
+    assert.equal(url, "https://api.torob.com/update/webhook/v1/");
+    assert.equal(req.headers.Authorization, "Bearer test-only");
+    assert.deepEqual(JSON.parse(req.body), { items: [item] });
+    assert.equal(req.redirect, "error");
+    return new Response(JSON.stringify(options?.data ?? {}), { status, headers: options?.headers });
+  });
+  assert.deepEqual(await request(200, { data: { message: "success" } }), { state: "accepted" });
+  assert.deepEqual(await request(200), { state: "retry", error: "invalid_acceptance" });
+  assert.deepEqual(await request(401), { state: "failed", error: "http_401" });
+  assert.deepEqual(await request(403), { state: "failed", error: "http_403" });
+  assert.deepEqual(await request(429, { headers: { "Retry-After": "23" } }), { state: "retry", error: "http_429", retryAfter: 23000 });
+  assert.deepEqual(await request(500), { state: "retry", error: "http_500" });
+  assert.deepEqual(await sendTorobWebhook([item], "test-only", async () => { throw new DOMException("test", "TimeoutError"); }), { state: "retry", error: "timeout" });
+  assert.equal((await sendTorobWebhook(Array(101).fill(item), "test-only", async () => assert.fail())).error, "invalid_batch");
+  assert.equal((await sendTorobWebhook([item, { ...item, page_url: "https://other.example/product" }], "test-only", async () => assert.fail())).error, "invalid_batch");
 });
 
 console.log("\n==================================================================");

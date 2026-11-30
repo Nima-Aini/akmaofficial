@@ -83,6 +83,10 @@ export function calculateProductPricing(
   };
 }
 
+export function hasPositiveProductPrice(pricing: { unitPrice: number; lineTotal: number }) {
+  return isPositiveSafeInteger(pricing.unitPrice) && isPositiveSafeInteger(pricing.lineTotal);
+}
+
 export function getProductPricePresentation(
   product: PriceableProduct,
   quantity: number,
