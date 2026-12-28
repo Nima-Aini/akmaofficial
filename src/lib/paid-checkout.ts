@@ -181,7 +181,7 @@ export async function verifyIntentPayment(
 }
 
 export async function repairPaidSms(id: number) {
-  return requireDatabase().transaction(async (tx) => {
+  return requireDatabase().transaction(async (tx: any) => {
     const [payment] = await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, id)).for("update");
     if (!payment?.orderId || payment.status !== "paid" || payment.rawGatewayResponse?.smsPending !== true) return;
     const [order] = await tx.select().from(orders).where(eq(orders.id, payment.orderId));

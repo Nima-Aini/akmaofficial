@@ -258,6 +258,7 @@ export async function verifyZibalPayment(trackId: string): Promise<PaymentVerify
 
   try {
     const res = await fetch("https://gateway.zibal.ir/v1/verify", {
+      signal: AbortSignal.timeout(10000), redirect: "error",
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -269,7 +270,7 @@ export async function verifyZibalPayment(trackId: string): Promise<PaymentVerify
     const data = await res.json();
     const resultCode = Number(data?.result);
 
-    if (resultCode === 100 || resultCode === 201) {
+    if (res.ok && (resultCode === 100 || resultCode === 201)) {
       const rawAmount = data?.amount;
       const numRials = typeof rawAmount === "number" ? rawAmount : Number(rawAmount);
       const validAmountRials = !isNaN(numRials) && numRials > 0 ? numRials : undefined;
@@ -289,11 +290,11 @@ export async function verifyZibalPayment(trackId: string): Promise<PaymentVerify
     return {
       success: false,
       resultCode,
-      confirmedFailure: resultCode === 202 && [3, 4, 5, 6, 8, 9, 10, 11, 12].includes(Number(data?.status)),
+      confirmedFailure: res.ok && resultCode === 202 && [3, 4, 5, 6, 8, 9, 10, 11, 12].includes(Number(data?.status)),
       error: data?.message || `تراکنش ناموفق بود یا لغو گردید (کد: ${resultCode})`,
     };
-  } catch (err: unknown) {
-    console.error("[PAYMENT] Zibal verification failed:", err);
+  } catch {
+    console.error("[PAYMENT] Zibal verification failed");
     return {
       success: false,
       resultCode: -1,
@@ -311,6 +312,7 @@ export async function verifyZarinpalPayment(authority: string, expectedAmountTom
   const merchantId = getZarinpalMerchantId();
   try {
     const res = await fetch(ZARINPAL_VERIFY_ENDPOINT, {
+      signal: AbortSignal.timeout(10000), redirect: "error",
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({ merchant_id: merchantId, amount: amountRials, authority }),
@@ -334,8 +336,8 @@ export async function verifyZarinpalPayment(authority: string, expectedAmountTom
       };
     }
     return { success: false, resultCode, error: "تأیید پرداخت ناموفق بود" };
-  } catch (error) {
-    console.error("[PAYMENT] Zarinpal verification failed:", error);
+  } catch {
+    console.error("[PAYMENT] Zarinpal verification failed");
     return { success: false, resultCode: -1, error: "خطا در استعلام وضعیت پرداخت از بانک" };
   }
 }
