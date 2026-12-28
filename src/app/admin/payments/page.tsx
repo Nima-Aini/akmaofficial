@@ -47,6 +47,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
       <p>ثبت {date(a.created_at)} · آخرین تغییر {date(a.updated_at)}</p>
       <p>تلاش خودکار {num(a.tries||0)} · آخرین بررسی {date(a.checked_at)} · نتیجه {a.outcome||"—"}</p>
       {a.reason && <p>کد بررسی <bdi>{a.reason}</bdi></p>}</details>
+    <Link className="underline" href={"/admin/payments/"+a.id}>سبد اولیه، تاریخچه و اقدامات مدیریتی</Link>
     </article>)}
     <nav className="flex justify-center gap-6">{r.page>1 && <a href={link(r.page-1)}>قبلی</a>} صفحه {num(r.page)} {r.page*25<Number(r.total)&&<a href={link(r.page+1)}>بعدی</a>}</nav>
   </main>

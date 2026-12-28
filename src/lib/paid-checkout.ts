@@ -72,6 +72,7 @@ export async function requestIntentPayment(id: string, customerId: number) {
 export async function verifyIntentPayment(
   id: string, trackId: string, provider: PaymentProvider,
   verifyOverride?: (trackId: string, amount: number, provider: PaymentProvider) => Promise<PaymentVerifyResult>,
+  forceGatewayCheck = false,
 ) {
   const database = requireDatabase();
   const attempt = (await database.select().from(paymentAttempts).where(and(eq(paymentAttempts.provider, provider), eq(paymentAttempts.trackId, trackId), eq(paymentAttempts.checkoutIntentId, id))).limit(1))[0];
@@ -88,13 +89,14 @@ export async function verifyIntentPayment(
   const review = { success: false, needsReconciliation: true, error: "پرداخت نیازمند بررسی است؛ دوباره پرداخت نکنید" };
   const saved = attempt.rawGatewayResponse;
   if (attempt.status === "needs_reconciliation" && saved?.reason !== "finalization_failed") return review;
-  const resume = attempt.status === "needs_reconciliation" && saved?.reason === "finalization_failed" &&
+  const resume = !forceGatewayCheck && attempt.status === "needs_reconciliation" && saved?.reason === "finalization_failed" &&
     saved.rawAmountRials === attempt.amountRials && typeof saved.resultCode === "number" && [100, provider === "zibal" ? 201 : 101].includes(saved.resultCode) && !!attempt.verifiedRef.trim();
   const verified: PaymentVerifyResult = resume
     ? { success: true, refNumber: attempt.verifiedRef, rawAmountRials: attempt.amountRials, resultCode: Number(saved?.resultCode), paidAt: typeof saved?.paidAt === "string" ? new Date(saved.paidAt) : undefined }
     : verifyOverride
     ? await verifyOverride(trackId, intent.totalAmount, provider)
     : await verifyPayment(provider, trackId, intent.totalAmount);
+  if (forceGatewayCheck && attempt.verifiedRef && verified.refNumber !== attempt.verifiedRef) return review;
   if (!verified.success) {
     if (verified.confirmedFailure) {
       await database.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: { resultCode: verified.resultCode }, updatedAt: new Date() })

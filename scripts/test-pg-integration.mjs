@@ -713,6 +713,27 @@ try {
     assert.equal(messages.length, 1); assert.equal(messages[0].bodyId, 556162);
   });
 
+  await test("payment admin interventions require session, origin and immutable server-side action constraints",async()=>{
+    const {rows:[a]}=await pool.query("SELECT id,order_id FROM payment_attempts WHERE verified_ref='LATE-TEST'");
+    const Cookie="akma_admin_session="+createSessionToken(admin.username);
+    const post=(action,Origin="https://akmaofficial.ir",cookie=Cookie)=>fetch(baseUrl+"/api/admin/payments/action",{
+      method:"POST",redirect:"manual",headers:{Cookie:cookie,Origin},body:new URLSearchParams({id:String(a.id),action,note:"CI-AUDIT"})});
+    assert.equal((await post("note","https://akmaofficial.ir","")).status,401);
+    assert.equal((await post("note","https://invalid.example")).status,403);
+    assert.equal((await post("paid")).status,400);
+    assert.equal((await post("recover")).status,409);
+    assert.equal((await post("note")).status,303);
+    assert.equal((await post("refund_review")).status,303);
+    assert.equal((await post("refund_review")).status,409);
+    const detail=await fetch(baseUrl+"/admin/payments/"+a.id,{headers:{Cookie}});
+    assert.equal(detail.status,200);
+    assert.match(await detail.text(),/CI-AUDIT/);
+    const audit=await pool.query("SELECT actor FROM payment_admin_events WHERE attempt_id=$1",[a.id]);
+    assert.equal(audit.rowCount,2);
+    assert.equal(audit.rows[0].actor,admin.username);
+    assert.equal((await pool.query("SELECT order_id FROM payment_attempts WHERE id=$1",[a.id])).rows[0].order_id,a.order_id);
+  });
+
   await test("payment CSV requires admin and filters verified attempts", async () => {
     const url = baseUrl + "/api/admin/payments/export?q=LATE-TEST&view=linked";
     const denied = await fetch(url,{redirect:"manual"});
