@@ -1,6 +1,6 @@
 # AKMA — Torob and paid-only orders
 
-Branch `fix/verified-checkout-result` · last verified production commit `19a99a35bfc0f96140cead532a79b971f07d0add`.
+Branch `fix/verified-checkout-result` · current tested code `10f2aa9ca10742d380f3457df9c325b0aaf18497` · last verified production commit `19a99a35bfc0f96140cead532a79b971f07d0add`.
 The commit recorded at each checkpoint identifies the code under review. The log-only commit follows it.
 
 ## M1 — Baseline verified, 2026-12-28
@@ -23,3 +23,11 @@ The commit recorded at each checkpoint identifies the code under review. The log
 - Bank amount and reference are stored before order insertion. Retry uses persisted evidence. Late payments, missing references and amount conflicts require review. Untrusted cancellation cannot override review. Reject invalid line prices and hide internal checkout exceptions.
 - Added an isolated PostgreSQL constraint failure and recovery test, delayed settlement test and mismatch replay checks. No real money or production data used.
 - Next: verify [draft #14](https://github.com/Nima-Aini/akmaofficial/pull/14) CI, inspect failures and record the tested commit. M1 production blockers remain.
+
+## M4 — Verification completed on 10f2aa9ca10742d380f3457df9c325b0aaf18497
+
+- [M2 run](https://github.com/Nima-Aini/akmaofficial/actions/runs/52287981023) finished green, 63/63 unit and 46/46 PostgreSQL. Reviewed the overview of 22 captures and detailed retail/wholesale product views. Test header logo appeared unloaded and 390px retail add button text wrapped tightly to three lines. Support phone is labeled for consultation. These are isolated fixtures, not production visual sign-off.
+- [M3 run](https://github.com/Nima-Aini/akmaofficial/actions/runs/52288316278) passed 63/63 unit, 48/48 PostgreSQL, type check, migration safety, build and capture. The test_recovery constraint error was deliberate. Verified one order after a rollback and two recovery calls without another provider call. Late payment and amount mismatch stayed in review.
+- Draft #14 remains unmerged. This checkpoint changes only PROGRESS.md and skips repeated CI. Re-run checks on the final merge candidate before release. No production changes, live gateway requests or Torob activation.
+- Remaining gates: read-only production evidence for #13 per M1, separate approval before release, live reconciliation worker and provider confirmation, production visual review. Confirm the test logo and narrow button against live rendering before considering a design change.
+- Exact next action: obtain sanitized server preflight evidence per ops/TOROB.md on #13 (catalog mapping, clock, backup/restore readiness, Nginx and PM2), including payment worker health. Check a genuine Torob request only through the approved activation process. Keep both drafts separate.
