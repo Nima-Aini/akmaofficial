@@ -44,6 +44,7 @@ export async function GET(req: NextRequest) {
   const errorMsg = processRes.error || "تأیید تراکنش با خطا مواجه شد.";
   return NextResponse.redirect(paymentResultUrl("/checkout/result", {
     trackingCode: isIntent ? "" : orderId,
+    intent: isIntent ? orderId.slice(4) : "",
     status: "needsReconciliation" in processRes && processRes.needsReconciliation ? "review" : "failed", error: errorMsg,
   }));
 }

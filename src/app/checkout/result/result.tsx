@@ -6,7 +6,7 @@ import { CheckCircle2, XCircle, Copy, Check } from "lucide-react";
 import { useCart } from "@/context/cart-context";
 import { matchingCart, type Receipt } from "@/lib/checkout-receipt";
 
-export default function Result({ receipt, review: needsReview = false }: { receipt?: Receipt; review?: boolean }) {
+export default function Result({ receipt, intent, review: needsReview = false }: { intent?: string; receipt?: Receipt; review?: boolean }) {
   const { trackingCode, ref, trackId } = receipt ?? {};
   const isSuccess = Boolean(receipt);
   const [copied, setCopied] = useState(false);
@@ -21,6 +21,36 @@ export default function Result({ receipt, review: needsReview = false }: { recei
     } catch { /* Keep the cart if storage is unavailable. */ }
   }, [receipt, storageHydrated, items, cartMode, clearCart]);
 
+  const [verified,setVerified]=useState(false);
+  useEffect(()=>{
+    if(!needsReview || !intent || !/^[0-9a-f-]{36}$/i.test(intent)) return;
+    let active=true;
+    let timer:ReturnType<typeof setTimeout>;
+    let delay=4000;
+    async function check(){
+      if(!active) return;
+      try {
+        const res=await fetch("/api/customer/payment-status?"+new URLSearchParams({intent:intent!}),
+          {cache:"no-store",signal:AbortSignal.timeout(10000)});
+        if(res.status===401 || res.status===404) return;
+        if(res.ok){
+          const data=await res.json();
+          if(!active) return;
+          if(data.state==="paid"){
+            window.location.replace("/checkout/result?"+new URLSearchParams({status:"success",trackingCode:data.trackingCode,trackId:data.trackId}));
+            return;
+          }
+          setVerified(data.state==="verified");
+        }
+      } catch { /* Retry only the read-only status check. */ }
+      if(active){
+        timer=setTimeout(check,delay);
+        delay=Math.min(30000,delay*1.5);
+      }
+    }
+    void check();
+    return ()=>{active=false;clearTimeout(timer);};
+  },[intent,needsReview]);
   const copyTracking = () => {
     if (trackingCode) {
       navigator.clipboard.writeText(trackingCode);
@@ -110,9 +140,9 @@ export default function Result({ receipt, review: needsReview = false }: { recei
               <span className="inline-block rounded-full bg-rose-100/80 px-4 py-1 text-xs font-black text-rose-800">
                 {needsReview ? "نیازمند بررسی بانکی" : "پرداخت ناموفق"}
               </span>
-              <h1 className="text-2xl sm:text-3xl font-black text-[#1C1816]">{needsReview ? "پرداخت نیازمند بررسی است" : "پرداخت انجام نشد"}</h1>
+              <h1 className="text-2xl sm:text-3xl font-black text-[#1C1816]">{needsReview ? verified ? "پرداخت تأیید شد" : "پرداخت نیازمند بررسی است" : "پرداخت انجام نشد"}</h1>
               <p className="text-sm text-[#736B63]">
-                {needsReview ? "تأیید پرداخت در این صفحه امکان‌پذیر نیست. پیش از پرداخت مجدد، سفارش‌های حساب خود را بررسی کنید یا با پشتیبانی تماس بگیرید." : "پرداخت تأیید نشد. اقلام سبد خرید شما محفوظ است."}
+                {needsReview ? verified ? "پرداخت شما با موفقیت تأیید شده است. ثبت نهایی سفارش در حال انجام است و نیازی به پرداخت مجدد نیست." : "وضعیت پرداخت شما در حال بررسی است. لطفاً تا مشخص شدن نتیجه، مجدداً پرداخت نکنید." : "پرداخت تأیید نشد. اقلام سبد خرید شما محفوظ است."}
               </p>
             </div>
 

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { db } from "@/db";
 import { checkoutIntents, orders, paymentAttempts, type OrderItem } from "@/db/schema";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { createPayment, getConfiguredPaymentProvider, verifyPayment, tomansToRials, type PaymentProvider, type PaymentVerifyResult } from "./payment";
 import { enqueueOrderSms } from "./sms-outbox";
 
@@ -15,6 +15,31 @@ export type CheckoutSnapshot = {
 function requireDatabase() {
   if (!db) throw new Error("اتصال به پایگاه داده برای پرداخت الزامی است");
   return db;
+}
+
+// Serialize only the short reservation. No bank calls while holding a database lock.
+export async function reserveCheckout(customerId:number,snapshot:CheckoutSnapshot,totalAmount:number) {
+  tomansToRials(totalAmount);
+  const database=requireDatabase();
+  const id=await database.transaction(async(tx:any)=>{
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(17106,${customerId}::int)`);
+    const match=await tx.execute(sql`
+      SELECT i.id FROM checkout_intents i
+      WHERE i.customer_id=${customerId} AND i.order_id IS NULL
+        AND i.order_data=${JSON.stringify(snapshot)}::jsonb AND i.total_amount=${totalAmount}
+        AND (EXISTS (SELECT 1 FROM payment_attempts a WHERE a.checkout_intent_id=i.id
+          AND a.status IN ('pending','needs_reconciliation','paid','duplicate_paid'))
+          OR (i.created_at>now()-interval '2 minutes' AND NOT EXISTS
+            (SELECT 1 FROM payment_attempts a WHERE a.checkout_intent_id=i.id)))
+      ORDER BY i.created_at DESC LIMIT 1`);
+    if(match.rows.length) return {intentId:match.rows[0].id,existing:true};
+    const intentId=crypto.randomUUID();
+    await tx.insert(checkoutIntents).values({id:intentId,customerId,orderData:snapshot,totalAmount,
+      status:"pending",expiresAt:new Date(Date.now()+1800000),createdAt:new Date(),updatedAt:new Date()});
+    return {intentId,existing:false};
+  });
+  if(id.existing) return {intentId:id.intentId,totalAmount,paymentLink:null};
+  return requestIntentPayment(id.intentId,customerId);
 }
 
 export async function startPaidCheckout(customerId: number, snapshot: CheckoutSnapshot, totalAmount: number) {

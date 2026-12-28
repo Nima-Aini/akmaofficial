@@ -196,13 +196,26 @@ try {
 
   await test("initial checkout persists only an intent, and verified settlement creates one order", async () => {
     const before = (await db.select().from(orders)).length;
-    const response = await post("/api/orders", {
+    const sendCheckout = () => post("/api/orders", {
       customerName: customerA.name, customerPhone: customerA.phone, customerAddress: "تهران خیابان آزادی پلاک ۱۰۰",
       customerProvince: "تهران", customerCity: "تهران", postalCode: "1234567890", paymentMethod: "online",
       items: [{ productId: product.id, quantity: 1, price: 1 }],
     }, `akma_customer_session=${createCustomerToken(customerA.phone)}`);
-    const body = await response.json();
+    const responses=await Promise.all([sendCheckout(),sendCheckout()]);
+    const response=responses.find(r=>r.status===200);
+    const duplicate=responses.find(r=>r.status===409);
+    assert.ok(response && duplicate);
+    const review=await duplicate.json();
+    assert.equal(review.review,true);
+    assert.equal(review.paymentLink,undefined);
+    const lookup=user=>fetch(baseUrl+"/api/customer/payment-status?intent="+review.intentId,
+      user?{headers:{Cookie:"akma_customer_session="+createCustomerToken(user.phone)}}:{});
+    assert.equal((await lookup(null)).status,401);
+    assert.equal((await lookup(customerB)).status,404);
+    assert.deepEqual(await (await lookup(customerA)).json(),{state:"pending"});
+        const body = await response.json();
     assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(review.intentId,body.intentId);
     assert.match(body.paymentLink, /^https:\/\/payments\.invalid\//);
     assert.equal((await db.select().from(orders)).length, before);
     const intent = (await db.select().from(checkoutIntents).where(eq(checkoutIntents.id, body.intentId)))[0];
@@ -217,6 +230,8 @@ try {
     assert.ok(results.every((r) => r.success), JSON.stringify(results));
     assert.equal(results[0].trackingCode, results[1].trackingCode);
     const code = results[0].trackingCode;
+    assert.deepEqual(await (await lookup(customerA)).json(),{state:"paid",trackingCode:code,trackId:attempt.trackId});
+    assert.equal((await lookup(customerB)).status,404);
     const url = `${baseUrl}/checkout/result?status=success&trackingCode=${code}&trackId=`;
     const auth = user => ({headers: {Cookie: `akma_customer_session=${createCustomerToken(user.phone)}`}});
     const receipt = async (user, track = attempt.trackId) => {

@@ -9,8 +9,8 @@ export const dynamic = "force-dynamic";
 export default async function PaymentResultPage({ searchParams }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const { trackingCode, trackId, status } = await searchParams;
-  if (status !== "success") return <Result review={status !== "failed" && status !== "canceled"} />;
+  const { trackingCode, trackId, status, intent } = await searchParams;
+  if (status !== "success") return <Result intent={typeof intent==="string"?intent:undefined} review={status !== "failed" && status !== "canceled"} />;
   const customer = await getCurrentCustomer();
   if (!db || !customer || typeof trackingCode !== "string" || !trackingCode ||
       typeof trackId !== "string" || !trackId) return <Result review />;
