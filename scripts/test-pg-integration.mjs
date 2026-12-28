@@ -693,6 +693,21 @@ try {
     assert.equal(messages.length, 1); assert.equal(messages[0].bodyId, 556162);
   });
 
+  await test("payment CSV requires admin and filters verified attempts", async () => {
+    const url = baseUrl + "/api/admin/payments/export?q=LATE-TEST&view=linked";
+    const denied = await fetch(url,{redirect:"manual"});
+    assert.ok([401,403,307].includes(denied.status));
+    const headers = {Cookie: `akma_admin_session=${createSessionToken(admin.username)}`};
+    const response = await fetch(url,{headers});
+    assert.equal(response.status,200);
+    const body = await response.text();
+    assert.match(body,/LATE-TEST/);
+    assert.match(body,/100000,.*دارد|100000",.*دارد/);
+    assert.equal(body.split("\n").length,2);
+    const missing = await fetch(url.replace("linked","missing"),{headers});
+    assert.equal((await missing.text()).split("\n").length,1);
+  });
+
   await test("shipping requires tracking and repeated save is idempotent", async () => {
     const order = (await db.insert(orders).values(orderValues(customerA, "AKM-SMS-SHIPPING")).returning())[0];
     const cookie = `akma_admin_session=${createSessionToken(admin.username)}`;
