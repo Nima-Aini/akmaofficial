@@ -42,7 +42,7 @@ try {
   RETURNING a.checkout_intent_id, a.track_id, a.provider`);
   for (const attempt of intentAttempts) {
     try {
-      await verifyIntentPayment(attempt.checkout_intent_id, attempt.track_id, attempt.provider);
+      await verifyIntentPayment(attempt.checkout_intent_id, attempt.track_id, attempt.provider, undefined, false, true);
     } catch {
       console.error('[PAYMENT] intent reconciliation failed');
     }

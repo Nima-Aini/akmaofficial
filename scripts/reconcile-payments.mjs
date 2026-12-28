@@ -44,7 +44,7 @@ async function run(client) {
     examined++;
     let outcome='error';
     try {
-      const result=await verifyIntentPayment(a.checkout_intent_id,a.track_id,a.provider);
+      const result=await verifyIntentPayment(a.checkout_intent_id,a.track_id,a.provider,undefined,false,true);
       outcome=result.success?'resolved':result.needsReconciliation?'review':'rejected';
     } catch { errors++; }
     if(outcome==='resolved') resolved++;

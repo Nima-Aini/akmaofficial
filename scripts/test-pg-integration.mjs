@@ -757,6 +757,27 @@ try {
     assert.equal((await pool.query("SELECT order_id FROM payment_attempts WHERE id=$1",[a.id])).rows[0].order_id,a.order_id);
   });
 
+  await test("financial summary counts recovery once and separates paid orders without evidence",async()=>{
+    const headers={Cookie:"akma_admin_session="+createSessionToken(admin.username)};
+    const read=async q=>{
+      const response=await fetch(baseUrl+"/api/admin/payments/export?summary=1&page=5&q="+q,{headers});
+      assert.equal(response.status,200);
+      const lines=(await response.text()).trim().split("\n");
+      assert.equal(lines.length,2);
+      return lines[1].replaceAll('"','').split(",");
+    };
+    const recovered=await read("TEST-RECOVERY");
+    assert.deepEqual(recovered.slice(2,7),["1","100000","1","100000","0"]);
+    assert.equal(recovered.at(-1),"1");
+    await db.insert(orders).values(orderValues(customerA,"AKM-REPORT-UNBOUND",{totalAmount:83900,paymentStatus:"paid",orderType:"wholesale"}));
+    const unbound=await read("AKM-REPORT-UNBOUND");
+    assert.deepEqual(unbound.slice(0,7),["نامشخص","عمده","0","0","1","83900","1"]);
+    assert.equal(unbound.at(-1),"0");
+    const page=await fetch(baseUrl+"/admin/payments?q=AKM-REPORT-UNBOUND",{headers});
+    assert.equal(page.status,200);
+    assert.match(await page.text(),/۸۳٬۹۰۰/);
+  });
+
   await test("payment CSV requires admin and filters verified attempts", async () => {
     const url = baseUrl + "/api/admin/payments/export?q=LATE-TEST&view=linked";
     const denied = await fetch(url,{redirect:"manual"});

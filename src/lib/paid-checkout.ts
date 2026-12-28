@@ -98,6 +98,7 @@ export async function verifyIntentPayment(
   id: string, trackId: string, provider: PaymentProvider,
   verifyOverride?: (trackId: string, amount: number, provider: PaymentProvider) => Promise<PaymentVerifyResult>,
   forceGatewayCheck = false,
+  automatic = false,
 ) {
   const database = requireDatabase();
   const attempt = (await database.select().from(paymentAttempts).where(and(eq(paymentAttempts.provider, provider), eq(paymentAttempts.trackId, trackId), eq(paymentAttempts.checkoutIntentId, id))).limit(1))[0];
@@ -186,14 +187,18 @@ export async function verifyIntentPayment(
         paymentLink: payment.paymentLink, paymentRefId: verified.refNumber,
         paymentTrackId: trackId, paidAt: now, createdAt: now, updatedAt: now,
       }).returning())[0];
-      await tx.update(paymentAttempts).set({ status: "paid", orderId: order.id, verifiedRef: verified.refNumber, rawGatewayResponse: { resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials }, updatedAt: now }).where(eq(paymentAttempts.id, payment.id));
+      const settlement = {
+        resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials,
+        paidAt: verified.paidAt?.toISOString(),
+        finalizedBy: forceGatewayCheck ? "admin" : automatic ? "worker" : resume ? "resumed" : "callback",
+      };
+      await tx.update(paymentAttempts).set({ status: "paid", orderId: order.id, verifiedRef: verified.refNumber, rawGatewayResponse: settlement, updatedAt: now }).where(eq(paymentAttempts.id, payment.id));
       await tx.update(checkoutIntents).set({ status: "paid", orderId: order.id, updatedAt: now }).where(eq(checkoutIntents.id, id));
       try {
         await tx.transaction((nested: any) => enqueueOrderSms(nested, "payment_success", order, `payment-success:${order.id}`, payment.id));
       } catch {
         await tx.update(paymentAttempts).set({
-          rawGatewayResponse: { resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials,
-            paidAt: verified.paidAt?.toISOString(), smsPending: true },
+          rawGatewayResponse: { ...settlement, smsPending: true },
         }).where(eq(paymentAttempts.id, payment.id));
       }
       return { success: true, trackingCode, refNumber: verified.refNumber };
