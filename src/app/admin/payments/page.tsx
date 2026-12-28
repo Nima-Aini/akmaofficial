@@ -1,3 +1,5 @@
+import Link from "next/link";
+export const metadata = { robots: { index: false, follow: false } };
 import { paymentReport, states } from "@/lib/payment-report";
 import { notFound } from "next/navigation";
 
@@ -15,6 +17,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
     view:{missing:"تأییدشده بدون سفارش",linked:"سفارش منطبق",unlinked:"بدون سفارش",issue:"مغایرت‌ها"}
   };
   return <main dir="rtl" className="mx-auto max-w-6xl space-y-5 p-4 text-sm">
+    <Link href="/akma-secret-admin" className="underline">بازگشت به پنل مدیریت</Link>
     <h1 className="text-2xl font-bold">مدیریت پرداخت‌ها</h1>
     <form className="flex flex-wrap gap-3 [&>*]:rounded-lg [&>*]:border [&>*]:p-2">
       <input type="search" name="q" maxLength={100} defaultValue={q.get("q")||""} placeholder="نام، موبایل، تراکنش، مرجع یا سفارش" className="min-w-0 grow"/>
