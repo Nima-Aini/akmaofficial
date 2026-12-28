@@ -17,8 +17,7 @@ export default async function AdminPage() {
   await ensureSeeded();
   const authed = await requireAdmin();
   if (!authed) return <AdminLogin />;
-  const issues = await pool?.query(`SELECT count(*) AS total FROM payment_attempts
-    WHERE status IN ('duplicate_paid','needs_reconciliation') OR (status='paid' AND order_id IS NULL)`)
+  const issues = await pool?.query(`SELECT count(*) AS total FROM payment_current_issues`)
     .then(result => Number(result.rows[0].total)).catch(() => undefined);
   return <>
     <nav className="mx-auto max-w-7xl px-5 pt-6 lg:px-8" dir="rtl">
@@ -26,9 +25,10 @@ export default async function AdminPage() {
         مدیریت پرداخت‌ها
         {issues === undefined ? <span>شمارش هشدارها در دسترس نیست</span> : issues > 0 &&
           <span role="alert" className="rounded-full bg-rose-100 px-3 py-1 text-sm text-rose-900">
-            {issues.toLocaleString("fa-IR")} پرداخت نیازمند بررسی
+            {issues.toLocaleString("fa-IR")} هشدار مالی
           </span>}
       </Link>
+      <Link className="mx-3 underline" href="/admin/payments/incidents">مشاهده هشدارهای مالی</Link>
     </nav>
     <AdminPanel />
   </>;

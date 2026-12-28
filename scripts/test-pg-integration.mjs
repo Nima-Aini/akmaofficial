@@ -327,6 +327,8 @@ try {
       assert.equal((await check()).outcome,"review");
       await runWorker();
       assert.equal((await check()).tries,1);
+      const issues=await pool.query("SELECT kind,resolved_at FROM payment_incidents WHERE subject='attempt' AND subject_id=$1",[retry.id]);
+      assert.deepEqual(issues.rows,[{kind:"missing_order",resolved_at:null}]);
     } finally {
       await pool.query("ALTER TABLE orders DROP CONSTRAINT test_recovery");
     }
@@ -334,6 +336,12 @@ try {
     await Promise.all([runWorker(),runWorker()]);
     assert.equal((await check()).tries,2);
     assert.equal((await check()).outcome,"resolved");
+    const closed=await pool.query("SELECT resolved_at FROM payment_incidents WHERE subject='attempt' AND subject_id=$1",[retry.id]);
+    assert.equal(closed.rowCount,1);
+    assert.ok(closed.rows[0].resolved_at);
+    const history=await fetch(baseUrl+"/admin/payments/incidents?history=1",{headers:{Cookie:"akma_admin_session="+createSessionToken(admin.username)}});
+    assert.equal(history.status,200);
+    assert.match(await history.text(),/پرداخت تأیید شده اما سفارش ثبت نشده است/);
     const resume = () => verify(() => { throw new Error("unexpected bank call"); });
     assert.ok((await resume()).success);
     assert.ok((await resume()).success);

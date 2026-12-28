@@ -14,11 +14,12 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
   const link = (n:number)=>{const copy=new URLSearchParams(q);copy.set("page",String(n));return "?"+copy};
   const fields: Record<string,Record<string,string>> = {
     provider:{zibal:"زیبال",zarinpal:"زرین‌پال"}, mode:{retail:"تکی",wholesale:"عمده"},status:states,
-    view:{missing:"تأییدشده بدون سفارش",linked:"سفارش منطبق",unlinked:"بدون سفارش",issue:"مغایرت‌ها"}
+    view:{refund:"ارجاع بررسی استرداد",missing:"تأییدشده بدون سفارش",linked:"سفارش منطبق",unlinked:"بدون سفارش",issue:"مغایرت‌ها"}
   };
   return <main dir="rtl" className="mx-auto max-w-6xl space-y-5 p-4 text-sm">
     <Link href="/akma-secret-admin" className="underline">بازگشت به پنل مدیریت</Link>
     <h1 className="text-2xl font-bold">مدیریت پرداخت‌ها</h1>
+    <Link className="underline" href="/admin/payments/incidents">هشدارهای مالی جاری و تاریخچه رفع مغایرت‌ها</Link>
     <p>بررسی خودکار پرداخت‌ها · {!r.health ? "هنوز اجرایی ثبت نشده" :
       r.health.failures || r.health.stale ? "نیازمند بررسی" : "فعال"}
       {r.health && <> · آخرین اجرای موفق {date(r.health.succeeded)} · بررسی‌شده {num(r.health.examined)} · موفق {num(r.health.resolved)} · خطا {num(r.health.errors)}</>}</p>
@@ -33,7 +34,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
     </form>
     <h2 className="font-bold">گزارش مغایرت‌های مالی</h2>
     <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-      {Object.entries({verified:"دارای شواهد تأیید",matched:"منطبق با سفارش",missing:"تأییدشده بدون سفارش",pending:"در انتظار",review:"نیازمند بررسی",failed:"ناموفق",duplicates:"تکراری",total:"کل تلاش‌ها"}).map(([k,v])=>
+      {Object.entries({referrals:"ارجاع بررسی استرداد",mismatches:"مغایرت مبلغ یا مرجع",verified:"دارای شواهد تأیید",matched:"منطبق با سفارش",missing:"تأییدشده بدون سفارش",pending:"در انتظار",review:"نیازمند بررسی",failed:"ناموفق",duplicates:"تکراری",total:"کل تلاش‌ها"}).map(([k,v])=>
         <div key={k} className="rounded-xl border p-3">{v}<strong className="block text-xl">{num(r[k])}</strong></div>)}
     </div>
     <p>مبلغ تلاش‌های دارای شواهد تأیید با احتساب پرداخت‌های تکراری <b>{num(r.verified_amount)} تومان</b> است. اطلاعات تسویه، واریز بانکی، کارمزد و استرداد در این گزارش موجود نیست.</p>

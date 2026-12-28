@@ -59,6 +59,16 @@ async function run(client) {
     elapsed_ms=$4,failures=CASE WHEN $3=0 THEN 0 ELSE failures END,
     succeeded=CASE WHEN $3=0 THEN now() ELSE succeeded END WHERE singleton`,
     [examined,resolved,errors,Date.now()-start]);
+  // One snapshot for both transitions. Never write financial rows here.
+  await client.query(`WITH current_issues AS MATERIALIZED (SELECT * FROM payment_current_issues),
+    closed AS (
+      UPDATE payment_incidents p SET resolved_at=now() WHERE resolved_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM current_issues c WHERE
+        (c.subject,c.subject_id,c.kind)=(p.subject,p.subject_id,p.kind))
+    )
+    INSERT INTO payment_incidents(subject,subject_id,kind)
+    SELECT subject,subject_id,kind FROM current_issues
+    ON CONFLICT DO NOTHING`);
   console.log(JSON.stringify({examined,resolved,errors}));
   if(errors) process.exitCode=1;
 }

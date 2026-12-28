@@ -17,25 +17,9 @@ export async function paymentReport(q: URLSearchParams) {
     q.get("provider")||"",q.get("mode")||"",q.get("status")||"",day("from"),day("to"),q.get("view")||"", (page-1)*25];
   const { rows:[report] } = await pool.query(`
     WITH ledger AS (
-      SELECT a.id, r.tries,r.checked_at,r.outcome, a.provider,a.track_id,a.verified_ref,a.status,a.amount,a.created_at,a.updated_at,
-        a.raw_gateway_response->>'reason' reason, o.tracking_code,o.paid_at,
-        coalesce(i.order_data->>'customerName',o.customer_name) customer,
-        coalesce(i.order_data->>'customerPhone',o.customer_phone) phone,
-        coalesce(i.order_data->>'orderType',o.order_type) mode,
-        coalesce(a.status IN ('paid','duplicate_paid','needs_reconciliation')
-          AND a.provider IN ('zibal','zarinpal') AND trim(a.verified_ref) <> '' AND trim(a.track_id)<>''
-          AND a.amount>0 AND a.amount_rials=a.amount::numeric*10
-          AND a.raw_gateway_response->>'rawAmountRials'=a.amount_rials::text
-          AND (a.raw_gateway_response->>'resultCode'='100' OR
-            (a.provider='zibal' AND a.raw_gateway_response->>'resultCode'='201') OR
-            (a.provider='zarinpal' AND a.raw_gateway_response->>'resultCode'='101'))
-          AND (i.id IS NULL OR i.total_amount=a.amount)
-          AND coalesce(a.raw_gateway_response->>'reason','') IN ('','finalization_failed','late_payment'),false) evidence,
-        coalesce(o.payment_status='paid' AND o.payment_ref_id=a.verified_ref AND o.payment_track_id=a.track_id
-          AND o.total_amount=a.amount AND a.status='paid'
-          AND (i.id IS NULL OR (i.order_id=o.id AND i.customer_id=o.customer_id)),false) linked
-      FROM payment_attempts a LEFT JOIN payment_rechecks r ON r.attempt_id=a.id LEFT JOIN checkout_intents i ON i.id=a.checkout_intent_id
-      LEFT JOIN orders o ON o.id=a.order_id
+      SELECT a.*,
+        EXISTS(SELECT 1 FROM payment_admin_events e WHERE e.attempt_id=a.id AND e.action='refund_review') referred
+      FROM payment_review_ledger a
       WHERE ($2='' OR a.provider=$2) AND ($4='' OR a.status=$4)
         AND ($5::date IS NULL OR a.created_at >= $5::date) AND ($6::date IS NULL OR a.created_at < $6::date+1)
     ), filtered AS (
@@ -43,10 +27,12 @@ export async function paymentReport(q: URLSearchParams) {
       AND ($1='' OR strpos(lower(concat_ws(' ',customer,phone,track_id,verified_ref,tracking_code)),lower($1))>0)
       AND CASE $7 WHEN 'missing' THEN evidence AND tracking_code IS NULL
         WHEN 'linked' THEN linked WHEN 'unlinked' THEN tracking_code IS NULL
-        WHEN 'issue' THEN status IN ('duplicate_paid','needs_reconciliation') OR (status='paid' AND NOT (linked AND evidence))
+        WHEN 'refund' THEN referred WHEN 'issue' THEN (status='pending' AND (tries>=5 OR created_at<now()-interval '1 hour')) OR status IN ('duplicate_paid','needs_reconciliation') OR (status='paid' AND NOT (linked AND evidence))
         ELSE true END
     )
     SELECT (SELECT row_to_json(h) FROM (SELECT *,succeeded IS NULL OR succeeded<now()-interval '3 minutes' AS stale FROM payment_worker_health WHERE singleton) h) health,
+      count(*) FILTER(WHERE referred) referrals,
+      count(*) FILTER(WHERE reason='amount_or_reference_mismatch') mismatches,
       count(*) total,count(*) FILTER(WHERE evidence) verified,
       coalesce(sum(amount) FILTER(WHERE evidence),0) verified_amount,
       count(*) FILTER(WHERE evidence AND tracking_code IS NULL) missing,
