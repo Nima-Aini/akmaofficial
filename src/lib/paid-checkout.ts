@@ -91,7 +91,7 @@ export async function verifyIntentPayment(
   const resume = attempt.status === "needs_reconciliation" && saved?.reason === "finalization_failed" &&
     saved.rawAmountRials === attempt.amountRials && typeof saved.resultCode === "number" && !!attempt.verifiedRef;
   const verified: PaymentVerifyResult = resume
-    ? { success: true, refNumber: attempt.verifiedRef, rawAmountRials: attempt.amountRials, resultCode: Number(saved?.resultCode) }
+    ? { success: true, refNumber: attempt.verifiedRef, rawAmountRials: attempt.amountRials, resultCode: Number(saved?.resultCode), paidAt: typeof saved?.paidAt === "string" ? new Date(saved.paidAt) : undefined }
     : verifyOverride
     ? await verifyOverride(trackId, intent.totalAmount, provider)
     : await verifyPayment(provider, trackId, intent.totalAmount);
@@ -118,11 +118,11 @@ export async function verifyIntentPayment(
         const legacy = row.status === "needs_reconciliation" && row.rawGatewayResponse?.reason === "finalization_failed" && !row.verifiedRef;
         if (!legacy && !["pending", "failed"].includes(row.status)) return;
         const late = row.status === "failed" || (parent.status !== "paid" &&
-          (parent.status !== "pending" || parent.expiresAt <= new Date()));
+          (!["pending", "expired"].includes(parent.status) || row.createdAt > parent.expiresAt));
         await tx.update(paymentAttempts).set({
           status: "needs_reconciliation", verifiedRef: verified.refNumber, updatedAt: new Date(),
           rawGatewayResponse: { reason: late ? "late_payment" : "finalization_failed",
-            resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials },
+            resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials, paidAt: verified.paidAt?.toISOString() },
         }).where(eq(paymentAttempts.id, row.id));
       });
     }
@@ -144,7 +144,7 @@ export async function verifyIntentPayment(
         }
         return { success: true, trackingCode: previous.trackingCode, refNumber: previous.paymentRefId };
       }
-      if (fresh.status !== "pending" || payment.status === "paid") return review;
+      if (!["pending", "expired"].includes(fresh.status) || fresh.orderId || payment.orderId || payment.status === "paid" || payment.provider !== provider || payment.trackId !== trackId || fresh.customerId !== intent.customerId) return review;
       const other = (await tx.select({ id: paymentAttempts.id }).from(paymentAttempts).where(and(eq(paymentAttempts.provider, provider), eq(paymentAttempts.verifiedRef, verified.refNumber!), eq(paymentAttempts.status, "paid"))).limit(1))[0];
       if (other) {
         await tx.update(paymentAttempts).set({ rawGatewayResponse: { ...payment.rawGatewayResponse, reason: "reference_conflict" } }).where(eq(paymentAttempts.id, payment.id));
@@ -161,14 +161,35 @@ export async function verifyIntentPayment(
       }).returning())[0];
       await tx.update(paymentAttempts).set({ status: "paid", orderId: order.id, verifiedRef: verified.refNumber, rawGatewayResponse: { resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials }, updatedAt: now }).where(eq(paymentAttempts.id, payment.id));
       await tx.update(checkoutIntents).set({ status: "paid", orderId: order.id, updatedAt: now }).where(eq(checkoutIntents.id, id));
-      await enqueueOrderSms(tx, "payment_success", order, `payment-success:${order.id}`, payment.id);
+      try {
+        await tx.transaction((nested: any) => enqueueOrderSms(nested, "payment_success", order, `payment-success:${order.id}`, payment.id));
+      } catch {
+        await tx.update(paymentAttempts).set({
+          rawGatewayResponse: { resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials,
+            paidAt: verified.paidAt?.toISOString(), smsPending: true },
+        }).where(eq(paymentAttempts.id, payment.id));
+      }
       return { success: true, trackingCode, refNumber: verified.refNumber };
     });
-  } catch (error) {
+  } catch {
     // The attempt stays recoverable; a verified payment is never silently discarded.
-    console.error("Paid checkout finalization requires reconciliation:", error);
+    console.error("Paid checkout finalization requires reconciliation");
     await database.update(paymentAttempts).set({ status: "needs_reconciliation", rawGatewayResponse: { reason: "finalization_failed" }, updatedAt: new Date() })
       .where(and(eq(paymentAttempts.id, attempt.id), eq(paymentAttempts.status, "pending"))).catch(() => {});
     return { success: false, needsReconciliation: true, error: "پرداخت تأیید شد اما ثبت نهایی نیازمند بررسی است؛ دوباره پرداخت نکنید" };
   }
+}
+
+export async function repairPaidSms(id: number) {
+  return requireDatabase().transaction(async (tx) => {
+    const [payment] = await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, id)).for("update");
+    if (!payment?.orderId || payment.status !== "paid" || payment.rawGatewayResponse?.smsPending !== true) return;
+    const [order] = await tx.select().from(orders).where(eq(orders.id, payment.orderId));
+    if (!order || order.paymentStatus !== "paid" || order.paymentRefId !== payment.verifiedRef ||
+        order.paymentTrackId !== payment.trackId || order.totalAmount !== payment.amount) throw new Error("SMS order mismatch");
+    await enqueueOrderSms(tx, "payment_success", order, `payment-success:${order.id}`, payment.id);
+    await tx.update(paymentAttempts).set({
+      rawGatewayResponse: { ...payment.rawGatewayResponse, smsPending: false }, updatedAt: new Date(),
+    }).where(eq(paymentAttempts.id, id));
+  });
 }

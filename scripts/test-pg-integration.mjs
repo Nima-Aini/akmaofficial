@@ -35,7 +35,7 @@ const dbUrl = validatedDatabaseUrl();
 const schema = await import("../src/db/schema.ts");
 const { checkoutIntents, orders, paymentAttempts, smsNotifications, customerUsers, customerOtps, adminUsers, settings, products, cartProductSuggestions } = schema;
 const { atomicUpdateOrderPaymentRetry, createPayment, processOrderPaymentVerification } = await import("../src/lib/payment.ts");
-const { startPaidCheckout, requestIntentPayment, verifyIntentPayment } = await import("../src/lib/paid-checkout.ts");
+const { repairPaidSms, startPaidCheckout, requestIntentPayment, verifyIntentPayment } = await import("../src/lib/paid-checkout.ts");
 const { createCustomerToken, sendCustomerOtp } = await import("../src/lib/customer-auth.ts");
 const { createSessionToken, hashPassword } = await import("../src/lib/auth.ts");
 const { getAllProducts, saveSetting } = await import("../src/lib/store.ts");
@@ -305,22 +305,31 @@ try {
     assert.equal((await db.select().from(orders).where(eq(orders.paymentRefId, refNumber))).length, 1);
   });
 
-  await test("late verified payment is retained for review without creating an order", async () => {
+  await test("valid attempt survives expiry and outbox rollback with one durable repair", async () => {
     const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
       customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
       postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
         productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
     const { intentId } = await startPaidCheckout(customerA.id, snapshot, 100000);
+    await db.update(paymentAttempts).set({ createdAt: new Date(Date.now() - 60000) }).where(eq(paymentAttempts.checkoutIntentId, intentId));
     await db.update(checkoutIntents).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(checkoutIntents.id, intentId));
     const [attempt] = await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, intentId));
-    const result = await verifyIntentPayment(intentId, attempt.trackId, attempt.provider, async () => ({
+    await pool.query("ALTER TABLE sms_notifications ADD CONSTRAINT test_sms_fault CHECK (payment_attempt_id IS DISTINCT FROM " + Number(attempt.id) + ") NOT VALID");
+    try {
+      const result = await verifyIntentPayment(intentId, attempt.trackId, attempt.provider, async () => ({
       success: true, resultCode: 100, rawAmountRials: 1000000, refNumber: "LATE-TEST"
     }));
-    assert.ok(result.needsReconciliation);
+      assert.ok(result.success);
+    } finally {
+      await pool.query("ALTER TABLE sms_notifications DROP CONSTRAINT test_sms_fault");
+    }
     const [saved] = await db.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt.id));
-    assert.equal(saved.rawGatewayResponse.reason, "late_payment");
+    assert.equal(saved.rawGatewayResponse.smsPending, true);
     assert.equal(saved.verifiedRef, "LATE-TEST");
-    assert.equal(saved.orderId, null);
+    assert.ok(saved.orderId);
+    await Promise.all([repairPaidSms(attempt.id), repairPaidSms(attempt.id)]);
+    const queued = await pool.query("SELECT id FROM sms_notifications WHERE payment_attempt_id=$1", [attempt.id]);
+    assert.equal(queued.rowCount, 1);
   });
 
   await test("raw retail HTML exposes Torob fields in head for ordinary and crawler agents", async () => {
