@@ -1,3 +1,4 @@
+import { referenceInUse } from "./payment-reference";
 /**
  * Akma Official - Production Payment Gateway Integration (Zibal + Zarinpal)
  * Supports real online payment requests, relational payment attempts tracking,
@@ -746,7 +747,9 @@ export async function processOrderPaymentVerification(
 
   // 4. FAIL CLOSED: Reject if the provider result has no valid normalized amount
   if (typeof verifyRes.rawAmountRials !== "number" || isNaN(verifyRes.rawAmountRials) || verifyRes.rawAmountRials <= 0) {
-    if (db) await db.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: safeGatewayMetadata({ ...verifyRes, error: "invalid_or_missing_amount" }), updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+    if (db) await db.update(paymentAttempts).set({ status: "needs_reconciliation",
+      rawGatewayResponse: { ...safeGatewayMetadata(verifyRes), reason:"amount_or_reference_mismatch" }, updatedAt:new Date()
+    }).where(and(eq(paymentAttempts.id,attempt.id),eq(paymentAttempts.status,"pending")));
     return {
       success: false,
       error: "مبلغ دریافتی از درگاه پرداخت نامعتبر یا ناموجود است.",
@@ -756,7 +759,9 @@ export async function processOrderPaymentVerification(
   // 5. Verify returned payment amount exactly matches order total in Rials (orderTotalTomans * 10)
   const expectedRials = Math.round(Number(order.totalAmount) * 10);
   if (verifyRes.rawAmountRials !== expectedRials) {
-    if (db) await db.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: safeGatewayMetadata({ ...verifyRes, error: "amount_mismatch" }), updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+    if (db) await db.update(paymentAttempts).set({ status: "needs_reconciliation",
+      rawGatewayResponse: { ...safeGatewayMetadata(verifyRes), reason:"amount_or_reference_mismatch" }, updatedAt:new Date()
+    }).where(and(eq(paymentAttempts.id,attempt.id),eq(paymentAttempts.status,"pending")));
     return {
       success: false,
       error: `مبلغ پرداخت‌شده (${verifyRes.rawAmountRials} ریال) با مبلغ کل سفارش (${expectedRials} ریال) مغایرت دارد.`,
@@ -845,6 +850,17 @@ export async function processOrderPaymentVerification(
           };
         }
 
+        if (freshAttempt.orderId!==freshOrder.id || freshAttempt.trackId!==cleanTrackId ||
+            freshAttempt.provider!==attempt!.provider || freshOrder.totalAmount!==order.totalAmount ||
+            freshAttempt.status==="paid" || freshAttempt.status==="duplicate_paid" || freshAttempt.status==="needs_reconciliation") {
+          return {success:false,needsReconciliation:true,error:"تراکنش نیازمند بررسی است"};
+        }
+        if (await referenceInUse(tx,freshAttempt.provider,verifiedRefNumber,freshAttempt.id)) {
+          await tx.update(paymentAttempts).set({status:"needs_reconciliation",updatedAt:new Date(),
+            rawGatewayResponse:{...safeGatewayMetadata(verifyRes),reason:"reference_conflict"}
+          }).where(eq(paymentAttempts.id,freshAttempt.id));
+          return {success:false,needsReconciliation:true,error:"شماره مرجع قبلاً استفاده شده است"};
+        }
         // Fresh Order Settlement
         await tx
           .update(paymentAttempts)

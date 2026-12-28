@@ -830,6 +830,32 @@ try {
     assert.ok(claimed.updatedAt.getTime() > oldDate.getTime(), "opt-in reconciliation did not claim pending attempt");
   });
 
+  await test("concurrent independent intents cannot reuse a verified reference",async()=>{
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+
+    const make=async()=>{
+      const {intentId}=await startPaidCheckout(customerA.id,snapshot,100000);
+      const [a]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId,intentId));
+      return a;
+    };
+    const pair=await Promise.all([make(),make()]);
+    const settle=(a,refNumber)=>verifyIntentPayment(a.checkoutIntentId,a.trackId,a.provider,async()=>({
+      success:true,refNumber,resultCode:a.provider==="zibal"?201:101,rawAmountRials:1000000
+    }));
+    const results=await Promise.all(pair.map(a=>settle(a,"CI-REF-RACE")));
+    assert.equal(results.filter(r=>r.success).length,1);
+    assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id='CI-REF-RACE'")).rowCount,1);
+    const conflict=await pool.query("SELECT id FROM payment_attempts WHERE verified_ref='CI-REF-RACE' AND status='needs_reconciliation' AND raw_gateway_response->>'reason'='reference_conflict'");
+    assert.equal(conflict.rowCount,1);
+    await db.insert(orders).values(orderValues(customerA,"AKM-OLD-REF-GUARD",{paymentStatus:"paid",paymentRefId:"CI-OLD-REF"}));
+    const third=await make();
+    assert.equal((await settle(third,"CI-OLD-REF")).success,false);
+    assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id='CI-OLD-REF'")).rowCount,1);
+  });
+
   await test("application writes prove no memory fallback", async () => {
     assert.ok((await db.select().from(orders)).length); assert.ok((await db.select().from(paymentAttempts)).length);
     assert.ok((await db.select().from(customerUsers)).length); assert.ok((await db.select().from(settings)).length); assert.ok((await db.select().from(products)).length);
