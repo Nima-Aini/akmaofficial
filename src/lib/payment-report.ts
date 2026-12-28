@@ -46,7 +46,7 @@ export async function paymentReport(q: URLSearchParams) {
         WHEN 'issue' THEN status IN ('duplicate_paid','needs_reconciliation') OR (status='paid' AND NOT (linked AND evidence))
         ELSE true END
     )
-    SELECT (SELECT row_to_json(h) FROM payment_worker_health h WHERE singleton) health,
+    SELECT (SELECT row_to_json(h) FROM (SELECT *,succeeded IS NULL OR succeeded<now()-interval '3 minutes' AS stale FROM payment_worker_health WHERE singleton) h) health,
       count(*) total,count(*) FILTER(WHERE evidence) verified,
       coalesce(sum(amount) FILTER(WHERE evidence),0) verified_amount,
       count(*) FILTER(WHERE evidence AND tracking_code IS NULL) missing,

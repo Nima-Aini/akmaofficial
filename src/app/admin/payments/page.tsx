@@ -20,7 +20,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
     <Link href="/akma-secret-admin" className="underline">بازگشت به پنل مدیریت</Link>
     <h1 className="text-2xl font-bold">مدیریت پرداخت‌ها</h1>
     <p>بررسی خودکار پرداخت‌ها · {!r.health ? "هنوز اجرایی ثبت نشده" :
-      r.health.failures || Date.now()-Date.parse(r.health.succeeded)>180000 ? "نیازمند بررسی" : "فعال"}
+      r.health.failures || r.health.stale ? "نیازمند بررسی" : "فعال"}
       {r.health && <> · آخرین اجرای موفق {date(r.health.succeeded)} · بررسی‌شده {num(r.health.examined)} · موفق {num(r.health.resolved)} · خطا {num(r.health.errors)}</>}</p>
     <form className="flex flex-wrap gap-3 [&>*]:rounded-lg [&>*]:border [&>*]:p-2">
       <input type="search" name="q" maxLength={100} defaultValue={q.get("q")||""} placeholder="نام، موبایل، تراکنش، مرجع یا سفارش" className="min-w-0 grow"/>
