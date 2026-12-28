@@ -10,3 +10,9 @@ The commit recorded at each checkpoint identifies the code under review. The log
 - Blockers: no current server-side catalog, restore readiness, Nginx/PM2, clock or genuine Torob request/identity evidence. Follow ops/TOROB.md on #13. No merge, production change or paid transaction in this pass.
 - Remaining: checkout result trusts query status and clears the active cart. Verify order ownership, payment and matching cart before showing success. Check retry and late payment handling. No commission ledger identified in this storefront.
 - Next: add a server-backed receipt check and regression tests for forged URLs, wrong owner, stale receipts and separate carts.
+
+## M2 — Receipt and order access (parent 947b96377ad6075ddcbf4c2733b576f3f105780c)
+
+- Server checks owner, order, amount, attempt and payment reference. Cart clearing requires the originating session, mode and lines. Use account ID for assigned orders, preserving phone lookup for unassigned history.
+- Added regression checks for owner, recipient, anonymous, wrong track, and cart changes. CI pending. Production and #13 unchanged.
+- Next: run draft PR checks and inspect reconciliation failures.

@@ -2,6 +2,7 @@
  * Akma Store - Isolated Unit & Domain Logic Tests
  * Tests pricing logic, tier calculations, phone masking, OTP formatting, and wholesale quantity validation.
  */
+import { matchingCart } from "../src/lib/checkout-receipt.ts";
 import assert from "node:assert";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -76,6 +77,15 @@ async function runAsyncTest(name, fn) {
     console.error(`     Error: ${err.message}`);
   }
 }
+
+runTest("Receipt clears only matching quantities and sales mode", () => {
+  const items = [{productId: 1, quantity: 2}, {productId: 2, quantity: 1}];
+  const receipt = {items, mode: "retail"};
+  assert.ok(matchingCart(receipt, "retail", [...items].reverse()));
+  assert.ok(!matchingCart(receipt, "wholesale", items));
+  assert.ok(!matchingCart(receipt, "retail", [items[0], {...items[1], quantity: 3}]));
+  assert.ok(!matchingCart(receipt, "retail", []));
+});
 
 runTest("OTP generator creates secure 5-digit string", () => {
   const code1 = generateSecureOtp();

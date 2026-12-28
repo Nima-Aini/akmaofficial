@@ -216,6 +216,28 @@ try {
     const results = await Promise.all([verifyIntentPayment(intent.id, attempt.trackId, "zarinpal", verify), verifyIntentPayment(intent.id, attempt.trackId, "zarinpal", verify)]);
     assert.ok(results.every((r) => r.success), JSON.stringify(results));
     assert.equal(results[0].trackingCode, results[1].trackingCode);
+    const code = results[0].trackingCode;
+    const url = `${baseUrl}/checkout/result?status=success&trackingCode=${code}&trackId=`;
+    const auth = user => ({headers: {Cookie: `akma_customer_session=${createCustomerToken(user.phone)}`}});
+    const receipt = async (user, track = attempt.trackId) => {
+      const response = await fetch(url + encodeURIComponent(track), user ? auth(user) : {});
+      assert.equal(response.status, 200);
+      return (await response.text()).includes("سفارش شما با موفقیت ثبت و پرداخت شد");
+    };
+    assert.ok(await receipt(customerA));
+    assert.ok(!await receipt(null));
+    assert.ok(!await receipt(customerA, "wrong-id"));
+    await db.update(orders).set({ customerPhone: customerB.phone }).where(eq(orders.trackingCode, code));
+    try {
+      assert.ok(!await receipt(customerB));
+      for (const user of [customerA, customerB]) {
+        const response = await fetch(baseUrl + "/api/customer/orders", auth(user));
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).orders.some(row => row.trackingCode === code), user === customerA);
+      }
+    } finally {
+      await db.update(orders).set({ customerPhone: customerA.phone }).where(eq(orders.trackingCode, code));
+    }
     assert.equal((await db.select().from(orders)).length, before + 1);
     assert.equal((await db.select().from(smsNotifications).where(eq(smsNotifications.kind, "payment_success"))).length, 1);
   });

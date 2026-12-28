@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
   const customer = await getCurrentCustomer();
   const isAdmin = await requireAdmin();
   const isOwner =
-    Boolean(customer && (customer.id === order.customerId || customer.phone === order.customerPhone)) ||
+    Boolean(customer && (customer.id === order.customerId || (order.customerId == null && customer.phone === order.customerPhone))) ||
     isAdmin;
 
   // Masked safe customer name
