@@ -19,6 +19,9 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
   return <main dir="rtl" className="mx-auto max-w-6xl space-y-5 p-4 text-sm">
     <Link href="/akma-secret-admin" className="underline">بازگشت به پنل مدیریت</Link>
     <h1 className="text-2xl font-bold">مدیریت پرداخت‌ها</h1>
+    <p>بررسی خودکار پرداخت‌ها · {!r.health ? "هنوز اجرایی ثبت نشده" :
+      r.health.failures || Date.now()-Date.parse(r.health.succeeded)>180000 ? "نیازمند بررسی" : "فعال"}
+      {r.health && <> · آخرین اجرای موفق {date(r.health.succeeded)} · بررسی‌شده {num(r.health.examined)} · موفق {num(r.health.resolved)} · خطا {num(r.health.errors)}</>}</p>
     <form className="flex flex-wrap gap-3 [&>*]:rounded-lg [&>*]:border [&>*]:p-2">
       <input type="search" name="q" maxLength={100} defaultValue={q.get("q")||""} placeholder="نام، موبایل، تراکنش، مرجع یا سفارش" className="min-w-0 grow"/>
       {Object.entries(fields).map(([k,options])=><select key={k} name={k} defaultValue={q.get(k)||""}>
@@ -42,6 +45,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
       <details><summary>مشاهده جزئیات تراکنش</summary>
       <p>شناسه <bdi>{a.track_id}</bdi> · مرجع <bdi>{a.verified_ref||"—"}</bdi></p>
       <p>ثبت {date(a.created_at)} · آخرین تغییر {date(a.updated_at)}</p>
+      <p>تلاش خودکار {num(a.tries||0)} · آخرین بررسی {date(a.checked_at)} · نتیجه {a.outcome||"—"}</p>
       {a.reason && <p>کد بررسی <bdi>{a.reason}</bdi></p>}</details>
     </article>)}
     <nav className="flex justify-center gap-6">{r.page>1 && <a href={link(r.page-1)}>قبلی</a>} صفحه {num(r.page)} {r.page*25<Number(r.total)&&<a href={link(r.page+1)}>بعدی</a>}</nav>

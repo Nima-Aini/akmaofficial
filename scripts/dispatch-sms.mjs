@@ -31,6 +31,7 @@ try {
   }
   // New paid-only sessions must be reconciled even if the buyer closes the tab.
   // Legacy unpaid orders retain their separate opt-in switch below.
+  if (!["active","dry-run"].includes(process.env.AKMA_INTENT_WORKER)) {
   const { rows: intentAttempts } = await pool.query(`WITH due AS (
     SELECT a.id FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
     WHERE (a.status='pending' OR (a.status='needs_reconciliation' AND a.raw_gateway_response->>'reason'='finalization_failed'))
@@ -45,6 +46,7 @@ try {
     } catch {
       console.error('[PAYMENT] intent reconciliation failed');
     }
+  }
   }
   if (process.env.AKMA_PAYMENT_RECONCILIATION_ENABLED === "true") {
     // Reconcile pending bank attempts even if the buyer closed the browser before redirect.

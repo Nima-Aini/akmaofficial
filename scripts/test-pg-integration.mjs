@@ -289,6 +289,14 @@ try {
     await requestIntentPayment(intentId, customerA.id);
     const retry = (await attempts()).find(row => row.id !== first.id);
     const verify = fn => verifyIntentPayment(intentId, retry.trackId, retry.provider, fn);
+    const runWorker = (apply=true) => new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,["--import","tsx","scripts/reconcile-payments.mjs",...(apply?["--apply"]:[])],
+        {env:{...process.env,DATABASE_URL:dbUrl,AKMA_TEST_TRANSPORT:"mock",AKMA_INTENT_WORKER:"active",AKMA_PAYMENT_BATCH:"1"}});
+      child.stderr.pipe(process.stderr);
+      child.on("error",reject);
+      child.on("close",code=>code===0?resolve():reject(new Error("worker exit "+code)));
+    });
+    const check = async()=> (await pool.query("SELECT *,next_check>now() AS delayed FROM payment_rechecks WHERE attempt_id=$1",[retry.id])).rows[0];
     const refNumber = "TEST-RECOVERY";
     await pool.query("ALTER TABLE orders ADD CONSTRAINT test_recovery CHECK (payment_ref_id <> 'TEST-RECOVERY') NOT VALID");
     try {
@@ -296,9 +304,21 @@ try {
       assert.ok(result.needsReconciliation);
       assert.equal((await attempts()).find(row => row.id === retry.id).verifiedRef, refNumber);
       await assert.rejects(requestIntentPayment(intentId, customerA.id));
+      await pool.query("UPDATE payment_attempts SET created_at=now()-interval '4 minutes' WHERE id=$1",[retry.id]);
+      await runWorker(false);
+      assert.equal(await check(),undefined);
+      await runWorker();
+      assert.equal((await check()).delayed,true);
+      assert.equal((await check()).outcome,"review");
+      await runWorker();
+      assert.equal((await check()).tries,1);
     } finally {
       await pool.query("ALTER TABLE orders DROP CONSTRAINT test_recovery");
     }
+    await pool.query("UPDATE payment_rechecks SET next_check=now() WHERE attempt_id=$1",[retry.id]);
+    await Promise.all([runWorker(),runWorker()]);
+    assert.equal((await check()).tries,2);
+    assert.equal((await check()).outcome,"resolved");
     const resume = () => verify(() => { throw new Error("unexpected bank call"); });
     assert.ok((await resume()).success);
     assert.ok((await resume()).success);

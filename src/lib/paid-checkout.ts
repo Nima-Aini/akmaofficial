@@ -89,7 +89,7 @@ export async function verifyIntentPayment(
   const saved = attempt.rawGatewayResponse;
   if (attempt.status === "needs_reconciliation" && saved?.reason !== "finalization_failed") return review;
   const resume = attempt.status === "needs_reconciliation" && saved?.reason === "finalization_failed" &&
-    saved.rawAmountRials === attempt.amountRials && typeof saved.resultCode === "number" && !!attempt.verifiedRef;
+    saved.rawAmountRials === attempt.amountRials && typeof saved.resultCode === "number" && [100, provider === "zibal" ? 201 : 101].includes(saved.resultCode) && !!attempt.verifiedRef.trim();
   const verified: PaymentVerifyResult = resume
     ? { success: true, refNumber: attempt.verifiedRef, rawAmountRials: attempt.amountRials, resultCode: Number(saved?.resultCode), paidAt: typeof saved?.paidAt === "string" ? new Date(saved.paidAt) : undefined }
     : verifyOverride
