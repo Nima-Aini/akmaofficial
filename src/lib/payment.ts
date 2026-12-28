@@ -62,6 +62,7 @@ export interface PaymentVerifyResult {
 }
 
 export interface OrderPaymentProcessResult {
+  needsReconciliation?: boolean;
   success: boolean;
   alreadyPaid?: boolean;
   duplicatePaid?: boolean;
@@ -276,7 +277,7 @@ export async function verifyZibalPayment(trackId: string): Promise<PaymentVerify
       return {
         success: true,
         resultCode,
-        refNumber: data.refNumber ? String(data.refNumber) : `REF-${trackId}`,
+        refNumber: data.refNumber ? String(data.refNumber).trim() : undefined,
         rawAmountRials: validAmountRials,
         amountTomans: validAmountRials !== undefined ? Math.round(validAmountRials / 10) : undefined,
         cardNumber: data.cardNumber || undefined,
@@ -321,7 +322,7 @@ export async function verifyZarinpalPayment(authority: string, expectedAmountTom
       return {
         success: true,
         resultCode,
-        refNumber: String(data.ref_id),
+        refNumber: data.ref_id ? String(data.ref_id).trim() : undefined,
         // Zarinpal v4 verifies the exact amount supplied by the merchant but does not
         // echo it in the response. Preserve that server-trusted IRR amount for the
         // common strict settlement comparison; never source it from callback data.
@@ -760,7 +761,13 @@ export async function processOrderPaymentVerification(
     };
   }
 
-  const verifiedRefNumber = verifyRes.refNumber || `REF-${cleanTrackId}`;
+  const verifiedRefNumber = verifyRes.refNumber?.trim();
+  if (!verifiedRefNumber) {
+    if (db) await db.update(paymentAttempts).set({
+      status: "needs_reconciliation", rawGatewayResponse: { reason: "missing_reference" }, updatedAt: new Date(),
+    }).where(and(eq(paymentAttempts.id, attempt.id), eq(paymentAttempts.status, "pending")));
+    return { success: false, needsReconciliation: true, error: "کد مرجع پرداخت نیازمند بررسی است" };
+  }
   const now = verifyRes.paidAt || new Date();
 
   // 6. Database Transaction with row-level locking (FOR UPDATE) to prevent race conditions

@@ -16,3 +16,10 @@ The commit recorded at each checkpoint identifies the code under review. The log
 - Server checks owner, order, amount, attempt and payment reference. Cart clearing requires the originating session, mode and lines. Use account ID for assigned orders, preserving phone lookup for unassigned history.
 - Added regression checks for owner, recipient, anonymous, wrong track, and cart changes. CI pending. Production and #13 unchanged.
 - Next: run draft PR checks and inspect reconciliation failures.
+
+## M3 — Payment recovery (M2 code 6fd3d2dd557c04859f67938aaf7e9966df1493cc)
+
+- [M2 run](https://github.com/Nima-Aini/akmaofficial/actions/runs/52287981023) passed type checking, unit tests, PostgreSQL and build. Capture check in progress at checkpoint.
+- Bank amount and reference are stored before order insertion. Retry uses persisted evidence. Late payments, missing references and amount conflicts require review. Untrusted cancellation cannot override review. Reject invalid line prices and hide internal checkout exceptions.
+- Added an isolated PostgreSQL constraint failure and recovery test, delayed settlement test and mismatch replay checks. No real money or production data used.
+- Next: verify [draft #14](https://github.com/Nima-Aini/akmaofficial/pull/14) CI, inspect failures and record the tested commit. M1 production blockers remain.

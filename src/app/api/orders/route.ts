@@ -137,6 +137,9 @@ export async function POST(req: NextRequest) {
 
       // Compute trusted unit price strictly server-side
       const pricing = calculateProductPricing(product, qty, itemMode);
+      if (!isPositiveSafeInteger(pricing.unitPrice) || !isPositiveSafeInteger(pricing.lineTotal)) {
+        return NextResponse.json({ error: "قیمت کالا معتبر نیست" }, { status: 400 });
+      }
       const pack = getWholesalePackConfig(product);
       const productImages = getProductImages(product, itemMode);
       const retailUnitLabel = product.retailUnitLabel?.trim() || "عدد";
@@ -185,9 +188,7 @@ export async function POST(req: NextRequest) {
       paymentLink: checkout.paymentLink, totalAmount: checkout.totalAmount });
   } catch (error: unknown) {
     console.error("Order creation failed:", error);
-    const msg = error instanceof Error && !/MERCHANT|PAYMENT_PROVIDER|پیکربندی/.test(error.message)
-      ? error.message
-      : "خطا در اتصال به درگاه پرداخت";
+    const msg = "خطا در اتصال به درگاه پرداخت";
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

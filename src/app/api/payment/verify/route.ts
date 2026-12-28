@@ -30,14 +30,14 @@ export async function GET(req: NextRequest) {
     : await processOrderPaymentVerification(orderId, trackId, undefined, provider);
 
   if (processRes.success) {
-    const refNumber = processRes.refNumber || `REF-${trackId}`;
+    const refNumber = processRes.refNumber || "";
     return NextResponse.redirect(paymentResultUrl("/checkout/result", {
       trackingCode: isIntent ? ("trackingCode" in processRes ? processRes.trackingCode : "") : orderId, status: "success", ref: refNumber, trackId,
     }));
   }
 
   // A callback alone cannot prove cancellation; provider verification determines failure.
-  if (callbackCanceled && !processRes.success) {
+  if (callbackCanceled && !("needsReconciliation" in processRes && processRes.needsReconciliation)) {
     return NextResponse.redirect(paymentResultUrl("/checkout/result", { trackingCode: isIntent ? "" : orderId, status: "canceled" }));
   }
   // Verification failed

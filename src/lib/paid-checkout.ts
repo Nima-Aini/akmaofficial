@@ -54,6 +54,8 @@ export async function requestIntentPayment(id: string, customerId: number) {
   const selected = await database.transaction(async (tx: any) => {
     const locked = (await tx.select().from(checkoutIntents).where(eq(checkoutIntents.id, id)).for("update").limit(1))[0];
     if (!locked || locked.status !== "pending" || locked.expiresAt < new Date()) return null;
+    const review = (await tx.select({ id: paymentAttempts.id }).from(paymentAttempts).where(and(eq(paymentAttempts.checkoutIntentId, id), eq(paymentAttempts.status, "needs_reconciliation"))).limit(1))[0];
+    if (review) throw new Error("این پرداخت نیازمند بررسی بانکی است");
     const pending = (await tx.select().from(paymentAttempts).where(and(eq(paymentAttempts.checkoutIntentId, id), eq(paymentAttempts.status, "pending"))).limit(1))[0];
     if (pending?.paymentLink) return pending.paymentLink;
     await tx.insert(paymentAttempts).values({
@@ -83,7 +85,14 @@ export async function verifyIntentPayment(
     if (prior?.paymentStatus === "paid") return { success: true, trackingCode: prior.trackingCode, refNumber: prior.paymentRefId };
   }
 
-  const verified = verifyOverride
+  const review = { success: false, needsReconciliation: true, error: "پرداخت نیازمند بررسی است؛ دوباره پرداخت نکنید" };
+  const saved = attempt.rawGatewayResponse;
+  if (attempt.status === "needs_reconciliation" && saved?.reason !== "finalization_failed") return review;
+  const resume = attempt.status === "needs_reconciliation" && saved?.reason === "finalization_failed" &&
+    saved.rawAmountRials === attempt.amountRials && typeof saved.resultCode === "number" && !!attempt.verifiedRef;
+  const verified: PaymentVerifyResult = resume
+    ? { success: true, refNumber: attempt.verifiedRef, rawAmountRials: attempt.amountRials, resultCode: Number(saved?.resultCode) }
+    : verifyOverride
     ? await verifyOverride(trackId, intent.totalAmount, provider)
     : await verifyPayment(provider, trackId, intent.totalAmount);
   if (!verified.success) {
@@ -91,14 +100,32 @@ export async function verifyIntentPayment(
       await database.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: { resultCode: verified.resultCode }, updatedAt: new Date() })
         .where(and(eq(paymentAttempts.id, attempt.id), eq(paymentAttempts.status, "pending")));
     }
+    if (!verified.confirmedFailure || attempt.status === "needs_reconciliation") return review;
     return { success: false, error: verified.error || "پرداخت تأیید نشد" };
   }
-  if (!Number.isSafeInteger(verified.rawAmountRials) || verified.rawAmountRials !== tomansToRials(intent.totalAmount) || !verified.refNumber) {
-    await database.update(paymentAttempts).set({ status: "needs_reconciliation", rawGatewayResponse: { reason: "amount_or_reference_mismatch" }, updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+  if (!Number.isSafeInteger(verified.rawAmountRials) || verified.rawAmountRials !== tomansToRials(intent.totalAmount) || !verified.refNumber?.trim()) {
+    await database.update(paymentAttempts).set({ status: "needs_reconciliation", rawGatewayResponse: { reason: "amount_or_reference_mismatch" }, updatedAt: new Date() }).where(and(eq(paymentAttempts.id, attempt.id), eq(paymentAttempts.status, "pending")));
     return { success: false, needsReconciliation: true, error: "مبلغ یا کد مرجع پرداخت با نشست مطابقت ندارد؛ بررسی بانکی لازم است" };
   }
 
   try {
+    // Commit bank evidence independently so a rolled-back order can be recovered.
+    if (!resume) {
+      await database.transaction(async (tx: any) => {
+        const [parent] = await tx.select().from(checkoutIntents).where(eq(checkoutIntents.id, id)).for("update");
+        const [row] = await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt.id)).for("update");
+        if (!parent || !row || row.status === "paid" || row.status === "duplicate_paid") return;
+        const legacy = row.status === "needs_reconciliation" && row.rawGatewayResponse?.reason === "finalization_failed" && !row.verifiedRef;
+        if (!legacy && !["pending", "failed"].includes(row.status)) return;
+        const late = row.status === "failed" || (parent.status !== "paid" &&
+          (parent.status !== "pending" || parent.expiresAt <= new Date()));
+        await tx.update(paymentAttempts).set({
+          status: "needs_reconciliation", verifiedRef: verified.refNumber, updatedAt: new Date(),
+          rawGatewayResponse: { reason: late ? "late_payment" : "finalization_failed",
+            resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials },
+        }).where(eq(paymentAttempts.id, row.id));
+      });
+    }
     return await database.transaction(async (tx: any) => {
       // Lock the parent first: concurrent callbacks for different attempts serialize here.
       const fresh = (await tx.select().from(checkoutIntents).where(eq(checkoutIntents.id, id)).for("update").limit(1))[0];
@@ -106,6 +133,9 @@ export async function verifyIntentPayment(
       if (!fresh || !payment || payment.checkoutIntentId !== id || payment.amountRials !== verified.rawAmountRials) {
         return { success: false, error: "نشست یا تلاش پرداخت تغییر کرده است" };
       }
+      if (payment.status !== "paid" && (payment.status !== "needs_reconciliation" ||
+          payment.rawGatewayResponse?.reason !== "finalization_failed" || payment.verifiedRef !== verified.refNumber ||
+          payment.rawGatewayResponse.rawAmountRials !== verified.rawAmountRials || fresh.totalAmount !== payment.amount)) return review;
       if (fresh.status === "paid" && fresh.orderId) {
         const previous = (await tx.select().from(orders).where(eq(orders.id, fresh.orderId)).limit(1))[0];
         if (payment.status !== "paid") {
@@ -114,8 +144,12 @@ export async function verifyIntentPayment(
         }
         return { success: true, trackingCode: previous.trackingCode, refNumber: previous.paymentRefId };
       }
+      if (fresh.status !== "pending" || payment.status === "paid") return review;
       const other = (await tx.select({ id: paymentAttempts.id }).from(paymentAttempts).where(and(eq(paymentAttempts.provider, provider), eq(paymentAttempts.verifiedRef, verified.refNumber!), eq(paymentAttempts.status, "paid"))).limit(1))[0];
-      if (other) return { success: false, error: "کد مرجع قبلاً برای پرداخت دیگری استفاده شده است" };
+      if (other) {
+        await tx.update(paymentAttempts).set({ rawGatewayResponse: { ...payment.rawGatewayResponse, reason: "reference_conflict" } }).where(eq(paymentAttempts.id, payment.id));
+        return review;
+      }
       const data = fresh.orderData as CheckoutSnapshot;
       const now = verified.paidAt || new Date();
       const trackingCode = `AKM-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;

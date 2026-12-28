@@ -251,7 +251,7 @@ try {
     assert.equal((await db.select().from(orders)).length, before);
   });
 
-  await test("failed payment stays outside orders, then Zibal retry can settle", async () => {
+  await test("failed payment allows retry but mismatched Zibal amount stays quarantined", async () => {
     const beforeOrders = (await db.select().from(orders)).length;
     const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
       customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
@@ -267,11 +267,60 @@ try {
     assert.match(retry.paymentLink, /^https:\/\/payments\.invalid\//);
     const attempts = await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, checkout.intentId));
     assert.equal(attempts.length, 2);
-    const last = attempts.at(-1);
+    const last = attempts.find(row => row.id !== first.id);
     const mismatch = await verifyIntentPayment(checkout.intentId, last.trackId, "zibal", async () => ({ success: true, resultCode: 100, refNumber: `BAD-${checkout.intentId}`, rawAmountRials: 999999 }));
     assert.equal(mismatch.success, false);
     assert.equal(mismatch.needsReconciliation, true);
+    const replay = await verifyIntentPayment(checkout.intentId, last.trackId, "zibal", () => { throw new Error("quarantine bypass"); });
+    assert.ok(replay.needsReconciliation);
+    await assert.rejects(requestIntentPayment(checkout.intentId, customerA.id));
     assert.equal((await db.select().from(orders)).length, beforeOrders);
+  });
+
+  await test("verified retry survives an order insert failure and resumes without bank access", async () => {
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+    const { intentId } = await startPaidCheckout(customerA.id, snapshot, 100000);
+    const attempts = () => db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, intentId));
+    const [first] = await attempts();
+    await verifyIntentPayment(intentId, first.trackId, first.provider, async () => ({ success: false, confirmedFailure: true, resultCode: 202 }));
+    await requestIntentPayment(intentId, customerA.id);
+    const retry = (await attempts()).find(row => row.id !== first.id);
+    const verify = fn => verifyIntentPayment(intentId, retry.trackId, retry.provider, fn);
+    const refNumber = "TEST-RECOVERY";
+    await pool.query("ALTER TABLE orders ADD CONSTRAINT test_recovery CHECK (payment_ref_id <> 'TEST-RECOVERY') NOT VALID");
+    try {
+      const result = await verify(async () => ({ success: true, resultCode: 100, rawAmountRials: 1000000, refNumber }));
+      assert.ok(result.needsReconciliation);
+      assert.equal((await attempts()).find(row => row.id === retry.id).verifiedRef, refNumber);
+      await assert.rejects(requestIntentPayment(intentId, customerA.id));
+    } finally {
+      await pool.query("ALTER TABLE orders DROP CONSTRAINT test_recovery");
+    }
+    const resume = () => verify(() => { throw new Error("unexpected bank call"); });
+    assert.ok((await resume()).success);
+    assert.ok((await resume()).success);
+    assert.equal((await db.select().from(orders).where(eq(orders.paymentRefId, refNumber))).length, 1);
+  });
+
+  await test("late verified payment is retained for review without creating an order", async () => {
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+    const { intentId } = await startPaidCheckout(customerA.id, snapshot, 100000);
+    await db.update(checkoutIntents).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(checkoutIntents.id, intentId));
+    const [attempt] = await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, intentId));
+    const result = await verifyIntentPayment(intentId, attempt.trackId, attempt.provider, async () => ({
+      success: true, resultCode: 100, rawAmountRials: 1000000, refNumber: "LATE-TEST"
+    }));
+    assert.ok(result.needsReconciliation);
+    const [saved] = await db.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt.id));
+    assert.equal(saved.rawGatewayResponse.reason, "late_payment");
+    assert.equal(saved.verifiedRef, "LATE-TEST");
+    assert.equal(saved.orderId, null);
   });
 
   await test("raw retail HTML exposes Torob fields in head for ordinary and crawler agents", async () => {
