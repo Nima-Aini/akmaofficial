@@ -72,7 +72,12 @@ export async function paymentReport(q: URLSearchParams) {
       (SELECT coalesce(sum(total_amount),0) FROM order_rows) order_total,
       (SELECT count(*) FROM order_rows WHERE unproven) unproven,
       count(DISTINCT order_id) FILTER(WHERE linked AND evidence AND recovered) recovered,
-      (SELECT row_to_json(h) FROM (SELECT *,succeeded IS NULL OR succeeded<now()-interval '3 minutes' AS stale FROM payment_worker_health WHERE singleton) h) health,
+      (SELECT row_to_json(h) FROM (SELECT *,
+        (SELECT count(*) FROM payment_check_events WHERE started>=payment_worker_health.attempted
+          AND outcome='gateway_unavailable') gateway_errors,
+        (SELECT count(*) FROM payment_attempts WHERE status IN ('pending','needs_reconciliation')) backlog,
+        (SELECT min(created_at) FROM payment_attempts WHERE status IN ('pending','needs_reconciliation')) oldest,
+        succeeded IS NULL OR succeeded<now()-interval '3 minutes' AS stale FROM payment_worker_health WHERE singleton) h) health,
       count(*) FILTER(WHERE referred) referrals,
       count(*) FILTER(WHERE reason='amount_or_reference_mismatch') mismatches,
       count(*) total,count(*) FILTER(WHERE evidence) verified,

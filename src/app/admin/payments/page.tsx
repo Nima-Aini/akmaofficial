@@ -22,7 +22,9 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
     <Link className="underline" href="/admin/payments/incidents">هشدارهای مالی جاری و تاریخچه رفع مغایرت‌ها</Link>
     <p>بررسی خودکار پرداخت‌ها · {!r.health ? "هنوز اجرایی ثبت نشده" :
       r.health.failures || r.health.stale ? "نیازمند بررسی" : "فعال"}
-      {r.health && <> · آخرین اجرای موفق {date(r.health.succeeded)} · بررسی‌شده {num(r.health.examined)} · موفق {num(r.health.resolved)} · خطا {num(r.health.errors)}</>}</p>
+      {r.health && <> · آخرین اجرای موفق {date(r.health.succeeded)} · بررسی‌شده {num(r.health.examined)} · موفق {num(r.health.resolved)} · خطا {num(r.health.errors)}
+        <br/>آخرین تلاش {date(r.health.attempted)} · زمان پردازش {num(r.health.elapsed_ms)} میلی‌ثانیه · خطای ارتباط با درگاه {num(r.health.gateway_errors)}
+        <br/>تلاش‌های بلاتکلیف {num(r.health.backlog)} · قدیمی‌ترین مورد {date(r.health.oldest)} · اجراهای ناموفق متوالی {num(r.health.failures)}</>}</p>
     <form className="flex flex-wrap gap-3 [&>*]:rounded-lg [&>*]:border [&>*]:p-2">
       <input type="search" name="q" maxLength={100} defaultValue={q.get("q")||""} placeholder="نام، موبایل، تراکنش، مرجع یا سفارش" className="min-w-0 grow"/>
       {Object.entries(fields).map(([k,options])=><select key={k} name={k} defaultValue={q.get(k)||""}>

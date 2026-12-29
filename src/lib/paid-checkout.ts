@@ -123,6 +123,13 @@ export async function verifyIntentPayment(
     : verifyOverride
     ? await verifyOverride(trackId, intent.totalAmount, provider)
     : await verifyPayment(provider, trackId, intent.totalAmount);
+  if(verified.unavailable) return {...review,gatewayUnavailable:true};
+  if(verified.invalidEvidence){
+    await database.update(paymentAttempts).set({status:"needs_reconciliation",
+      rawGatewayResponse:{reason:"invalid_gateway_evidence",resultCode:verified.resultCode},updatedAt:new Date()
+    }).where(and(eq(paymentAttempts.id,attempt.id),eq(paymentAttempts.status,"pending")));
+    return review;
+  }
   if (forceGatewayCheck && attempt.verifiedRef && verified.refNumber !== attempt.verifiedRef) return review;
   if (!verified.success) {
     if (verified.confirmedFailure) {

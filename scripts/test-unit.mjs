@@ -43,6 +43,7 @@ import {
   getConfiguredPaymentProvider,
   tomansToRials,
   verifyZarinpalPayment,
+  verifyZibalPayment,
   ZARINPAL_REQUEST_ENDPOINT,
   ZARINPAL_VERIFY_ENDPOINT,
 } from "../src/lib/payment.ts";
@@ -456,6 +457,47 @@ await runAsyncTest("Zarinpal request uses official v4 endpoint and normalizes Au
     if (previous.merchant === undefined) delete process.env.ZARINPAL_MERCHANT_ID; else process.env.ZARINPAL_MERCHANT_ID = previous.merchant;
     if (previous.nodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = previous.nodeEnv;
     if (previous.integration === undefined) delete process.env.AKMA_INTEGRATION_TEST; else process.env.AKMA_INTEGRATION_TEST = previous.integration;
+  }
+});
+
+await runAsyncTest("Gateway transport rejects malformed evidence, mismatched echoes and unsafe integers",async()=>{
+  const savedFetch=globalThis.fetch;
+  const before={...process.env};
+  try {
+    delete process.env.AKMA_INTEGRATION_TEST;
+    process.env.ZIBAL_MERCHANT="fixture";
+    process.env.ZARINPAL_MERCHANT_ID="00000000-0000-0000-0000-000000000000";
+    let payload;
+    globalThis.fetch=async(_url,init)=>{
+      assert.equal(init.redirect,"error");
+      assert.ok(init.signal);
+      return {ok:true,json:async()=>payload};
+    };
+    for(const result of [100,201]){
+      payload={result,trackId:123,amount:"1000000",refNumber:"98765"};
+      const verified=await verifyZibalPayment("123");
+      assert.equal(verified.success,true);
+      assert.equal(verified.alreadyVerified,result===201);
+      assert.equal(verified.amountTomans,100000);
+    }
+    for(const change of [{trackId:124},{amount:[1000000]},{amount:"1e6"},{amount:null},{amount:1000001},{refNumber:{}},{refNumber:0},{refNumber:9007199254740992},{refNumber:undefined},{result:[201]}]){
+      payload={result:201,amount:1000000,refNumber:123,...change};
+      assert.equal((await verifyZibalPayment("123")).success,false);
+    }
+    for(const change of [{authority:"OTHER"},{amount:1000010},{ref_id:true},{ref_id:"0"},{ref_id:null},{ref_id:undefined},{code:[100]}]){
+      payload={data:{code:100,ref_id:123,...change}};
+      assert.equal((await verifyZarinpalPayment("TEST",100000)).success,false);
+    }
+    globalThis.fetch=async()=>{throw new DOMException("mock timeout","TimeoutError");};
+    for(const result of [await verifyZibalPayment("123"),await verifyZarinpalPayment("TEST",100000)]){
+      assert.equal(result.unavailable,true);
+      assert.ok(!result.success && !result.confirmedFailure);
+    }
+  }finally{
+    globalThis.fetch=savedFetch;
+    for(const key of ["AKMA_INTEGRATION_TEST","ZIBAL_MERCHANT","ZARINPAL_MERCHANT_ID"]){
+      if(before[key]===undefined) delete process.env[key]; else process.env[key]=before[key];
+    }
   }
 });
 

@@ -45,7 +45,10 @@ async function run(client) {
     let outcome='error';
     try {
       const result=await verifyIntentPayment(a.checkout_intent_id,a.track_id,a.provider,undefined,false,true);
-      outcome=result.success?'resolved':result.needsReconciliation?'review':'rejected';
+      if(result.gatewayUnavailable){
+        errors++;
+        outcome="gateway_unavailable";
+      } else outcome=result.success?'resolved':result.needsReconciliation?'review':'rejected';
     } catch { errors++; }
     if(outcome==='resolved') resolved++;
     const delay=Math.round(Math.min(21600,60*2**Math.min(n-1,9))*(1+Math.random()*0.2));
