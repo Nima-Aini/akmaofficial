@@ -1041,6 +1041,21 @@ try {
       assert.equal(row.orderId,null);
       assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id IN ($1,$2)",[ref,ref+"-2"])).rowCount,1);
     });
+    await test("incident storage failure cannot publish a healthy worker heartbeat",async()=>{
+      const client=await pool.connect();
+      try {
+        const health=async()=> (await client.query(
+          "SELECT failures,succeeded::text FROM payment_worker_health WHERE singleton")).rows[0];
+        const before=await health();
+        // Shadow the incident view only for this isolated connection.
+        await client.query("CREATE TEMP TABLE payment_current_issues (invalid_column integer)");
+        await assert.rejects(runPaymentBatch(client,{apply:true,verify:async()=>({success:false})}),
+          err=>err.code==="42703");
+        const after=await health();
+        assert.equal(after.failures,before.failures+1);
+        assert.equal(after.succeeded,before.succeeded);
+      } finally {client.release(true);}
+    });
     await test("targeted preview and recovery never substitute another pending attempt",async()=>{
       const other=await pendingFixture("zibal");
       const chosen=await pendingFixture("zarinpal");

@@ -66,10 +66,6 @@ export async function runPaymentBatch(client,{apply=false,verify,attemptId=null}
     ) UPDATE payment_check_events SET finished=now(),outcome=$3
       WHERE attempt_id=$1 AND sequence=$2`,[a.id,n,outcome,delay]);
   }
-  if(attemptId===null) await client.query(`UPDATE payment_worker_health SET examined=$1,resolved=$2,errors=$3,
-    elapsed_ms=$4,failures=CASE WHEN $3=0 THEN 0 ELSE failures END,
-    succeeded=CASE WHEN $3=0 THEN now() ELSE succeeded END WHERE singleton`,
-    [examined,resolved,errors,Date.now()-start]);
   // One snapshot for both transitions. Never write financial rows here.
   await client.query(`WITH current_issues AS MATERIALIZED (SELECT * FROM payment_current_issues),
     closed AS (
@@ -80,5 +76,10 @@ export async function runPaymentBatch(client,{apply=false,verify,attemptId=null}
     INSERT INTO payment_incidents(subject,subject_id,kind)
     SELECT subject,subject_id,kind FROM current_issues
     ON CONFLICT DO NOTHING`);
+  // A run is only complete after incident persistence succeeds.
+  if(attemptId===null) await client.query(`UPDATE payment_worker_health SET examined=$1,resolved=$2,errors=$3,
+    elapsed_ms=$4,failures=CASE WHEN $3=0 THEN 0 ELSE failures END,
+    succeeded=CASE WHEN $3=0 THEN now() ELSE succeeded END WHERE singleton`,
+    [examined,resolved,errors,Date.now()-start]);
   return {examined,resolved,errors};
 }
