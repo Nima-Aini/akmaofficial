@@ -194,6 +194,10 @@ export default function CheckoutPage() {
       });
 
       const data = await res.json();
+      if(res.status===409 && data.review && data.intentId){
+        window.location.assign("/checkout/result?"+new URLSearchParams({status:"review",intent:data.intentId}));
+        return;
+      }
       if (res.ok && data.ok) {
         // Also save profile details to customer account for convenience
         fetch("/api/customer/profile", {
@@ -210,6 +214,8 @@ export default function CheckoutPage() {
         }).catch(() => {});
 
         if (data.paymentLink) {
+          try { sessionStorage.setItem("akma_checkout_" + cartMode, data.intentId); }
+          catch { /* Payment can proceed without automatic cart cleanup. */ }
           window.location.assign(data.paymentLink);
         } else {
           setError("درگاه پرداخت در دسترس نیست؛ لطفاً دوباره تلاش کنید.");

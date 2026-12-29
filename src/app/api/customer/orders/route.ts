@@ -9,7 +9,7 @@ export async function GET() {
     return NextResponse.json({ ok: false, error: "لطفاً ابتدا وارد شوید" }, { status: 401 });
   }
 
-  const orders = await getCustomerOrders(customer.phone);
+  const orders = await getCustomerOrders(customer.id, customer.phone);
   const safeOrders = orders.map(({ adminNotes: _adminNotes, ...order }) => order);
   const safeCustomer = {
     id: customer.id,

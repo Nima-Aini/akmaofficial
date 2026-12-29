@@ -35,7 +35,7 @@ const dbUrl = validatedDatabaseUrl();
 const schema = await import("../src/db/schema.ts");
 const { checkoutIntents, orders, paymentAttempts, smsNotifications, customerUsers, customerOtps, adminUsers, settings, products, cartProductSuggestions } = schema;
 const { atomicUpdateOrderPaymentRetry, createPayment, processOrderPaymentVerification } = await import("../src/lib/payment.ts");
-const { startPaidCheckout, requestIntentPayment, verifyIntentPayment } = await import("../src/lib/paid-checkout.ts");
+const { repairPaidSms, startPaidCheckout, requestIntentPayment, verifyIntentPayment } = await import("../src/lib/paid-checkout.ts");
 const { createCustomerToken, sendCustomerOtp } = await import("../src/lib/customer-auth.ts");
 const { createSessionToken, hashPassword } = await import("../src/lib/auth.ts");
 const { getAllProducts, saveSetting } = await import("../src/lib/store.ts");
@@ -196,13 +196,26 @@ try {
 
   await test("initial checkout persists only an intent, and verified settlement creates one order", async () => {
     const before = (await db.select().from(orders)).length;
-    const response = await post("/api/orders", {
+    const sendCheckout = () => post("/api/orders", {
       customerName: customerA.name, customerPhone: customerA.phone, customerAddress: "تهران خیابان آزادی پلاک ۱۰۰",
       customerProvince: "تهران", customerCity: "تهران", postalCode: "1234567890", paymentMethod: "online",
       items: [{ productId: product.id, quantity: 1, price: 1 }],
     }, `akma_customer_session=${createCustomerToken(customerA.phone)}`);
-    const body = await response.json();
+    const responses=await Promise.all([sendCheckout(),sendCheckout()]);
+    const response=responses.find(r=>r.status===200);
+    const duplicate=responses.find(r=>r.status===409);
+    assert.ok(response && duplicate);
+    const review=await duplicate.json();
+    assert.equal(review.review,true);
+    assert.equal(review.paymentLink,undefined);
+    const lookup=user=>fetch(baseUrl+"/api/customer/payment-status?intent="+review.intentId,
+      user?{headers:{Cookie:"akma_customer_session="+createCustomerToken(user.phone)}}:{});
+    assert.equal((await lookup(null)).status,401);
+    assert.equal((await lookup(customerB)).status,404);
+    assert.deepEqual(await (await lookup(customerA)).json(),{state:"pending"});
+        const body = await response.json();
     assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(review.intentId,body.intentId);
     assert.match(body.paymentLink, /^https:\/\/payments\.invalid\//);
     assert.equal((await db.select().from(orders)).length, before);
     const intent = (await db.select().from(checkoutIntents).where(eq(checkoutIntents.id, body.intentId)))[0];
@@ -216,6 +229,39 @@ try {
     const results = await Promise.all([verifyIntentPayment(intent.id, attempt.trackId, "zarinpal", verify), verifyIntentPayment(intent.id, attempt.trackId, "zarinpal", verify)]);
     assert.ok(results.every((r) => r.success), JSON.stringify(results));
     assert.equal(results[0].trackingCode, results[1].trackingCode);
+    const code = results[0].trackingCode;
+    assert.deepEqual(await (await lookup(customerA)).json(),{state:"paid",trackingCode:code,trackId:attempt.trackId});
+    assert.equal((await lookup(customerB)).status,404);
+    const url = `${baseUrl}/checkout/result?status=success&trackingCode=${code}&trackId=`;
+    const auth = user => ({headers: {Cookie: `akma_customer_session=${createCustomerToken(user.phone)}`}});
+    const receipt = async (user, track = attempt.trackId) => {
+      const response = await fetch(url + encodeURIComponent(track), user ? auth(user) : {});
+      assert.equal(response.status, 200);
+      return (await response.text()).includes("سفارش شما با موفقیت ثبت و پرداخت شد");
+    };
+    assert.ok(await receipt(customerA));
+    const [originalEvidence]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,attempt.id));
+    await db.update(paymentAttempts).set({rawGatewayResponse:{}}).where(eq(paymentAttempts.id,attempt.id));
+    try {
+      assert.ok(!await receipt(customerA));
+      const replay=await verifyIntentPayment(intent.id,attempt.trackId,"zarinpal",()=>{throw new Error("no bank call");});
+      assert.ok(replay.needsReconciliation && !replay.success);
+    } finally {
+      await db.update(paymentAttempts).set({rawGatewayResponse:originalEvidence.rawGatewayResponse}).where(eq(paymentAttempts.id,attempt.id));
+    }
+    assert.ok(!await receipt(null));
+    assert.ok(!await receipt(customerA, "wrong-id"));
+    await db.update(orders).set({ customerPhone: customerB.phone }).where(eq(orders.trackingCode, code));
+    try {
+      assert.ok(!await receipt(customerB));
+      for (const user of [customerA, customerB]) {
+        const response = await fetch(baseUrl + "/api/customer/orders", auth(user));
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).orders.some(row => row.trackingCode === code), user === customerA);
+      }
+    } finally {
+      await db.update(orders).set({ customerPhone: customerA.phone }).where(eq(orders.trackingCode, code));
+    }
     assert.equal((await db.select().from(orders)).length, before + 1);
     assert.equal((await db.select().from(smsNotifications).where(eq(smsNotifications.kind, "payment_success"))).length, 1);
   });
@@ -229,7 +275,7 @@ try {
     assert.equal((await db.select().from(orders)).length, before);
   });
 
-  await test("failed payment stays outside orders, then Zibal retry can settle", async () => {
+  await test("failed payment allows retry but mismatched Zibal amount stays quarantined", async () => {
     const beforeOrders = (await db.select().from(orders)).length;
     const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
       customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
@@ -245,11 +291,97 @@ try {
     assert.match(retry.paymentLink, /^https:\/\/payments\.invalid\//);
     const attempts = await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, checkout.intentId));
     assert.equal(attempts.length, 2);
-    const last = attempts.at(-1);
+    const last = attempts.find(row => row.id !== first.id);
     const mismatch = await verifyIntentPayment(checkout.intentId, last.trackId, "zibal", async () => ({ success: true, resultCode: 100, refNumber: `BAD-${checkout.intentId}`, rawAmountRials: 999999 }));
     assert.equal(mismatch.success, false);
     assert.equal(mismatch.needsReconciliation, true);
+    const replay = await verifyIntentPayment(checkout.intentId, last.trackId, "zibal", () => { throw new Error("quarantine bypass"); });
+    assert.ok(replay.needsReconciliation);
+    await assert.rejects(requestIntentPayment(checkout.intentId, customerA.id));
     assert.equal((await db.select().from(orders)).length, beforeOrders);
+  });
+
+  await test("verified retry survives an order insert failure and resumes without bank access", async () => {
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+    const { intentId } = await startPaidCheckout(customerA.id, snapshot, 100000);
+    const attempts = () => db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, intentId));
+    const [first] = await attempts();
+    await verifyIntentPayment(intentId, first.trackId, first.provider, async () => ({ success: false, confirmedFailure: true, resultCode: 202 }));
+    await requestIntentPayment(intentId, customerA.id);
+    const retry = (await attempts()).find(row => row.id !== first.id);
+    const verify = fn => verifyIntentPayment(intentId, retry.trackId, retry.provider, fn);
+    const runWorker = (apply=true) => new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,["--import","tsx","scripts/reconcile-payments.mjs",...(apply?["--apply"]:[])],
+        {env:{...process.env,DATABASE_URL:dbUrl,AKMA_TEST_TRANSPORT:"mock",AKMA_INTENT_WORKER:"active",AKMA_PAYMENT_BATCH:"1"}});
+      child.stderr.pipe(process.stderr);
+      child.on("error",reject);
+      child.on("close",code=>code===0?resolve():reject(new Error("worker exit "+code)));
+    });
+    const check = async()=> (await pool.query("SELECT *,next_check>now() AS delayed FROM payment_rechecks WHERE attempt_id=$1",[retry.id])).rows[0];
+    const refNumber = "TEST-RECOVERY";
+    await pool.query("ALTER TABLE orders ADD CONSTRAINT test_recovery CHECK (payment_ref_id <> 'TEST-RECOVERY') NOT VALID");
+    try {
+      const result = await verify(async () => ({ success: true, resultCode: 100, rawAmountRials: 1000000, refNumber }));
+      assert.ok(result.needsReconciliation);
+      assert.equal((await attempts()).find(row => row.id === retry.id).verifiedRef, refNumber);
+      await assert.rejects(requestIntentPayment(intentId, customerA.id));
+      await pool.query("UPDATE payment_attempts SET created_at=now()-interval '4 minutes' WHERE id=$1",[retry.id]);
+      await runWorker(false);
+      assert.equal(await check(),undefined);
+      await runWorker();
+      assert.equal((await check()).delayed,true);
+      assert.equal((await check()).outcome,"review");
+      await runWorker();
+      assert.equal((await check()).tries,1);
+      const issues=await pool.query("SELECT kind,resolved_at FROM payment_incidents WHERE subject='attempt' AND subject_id=$1",[retry.id]);
+      assert.deepEqual(issues.rows,[{kind:"missing_order",resolved_at:null}]);
+    } finally {
+      await pool.query("ALTER TABLE orders DROP CONSTRAINT test_recovery");
+    }
+    await pool.query("UPDATE payment_rechecks SET next_check=now() WHERE attempt_id=$1",[retry.id]);
+    await Promise.all([runWorker(),runWorker()]);
+    assert.equal((await check()).tries,2);
+    assert.equal((await check()).outcome,"resolved");
+    const closed=await pool.query("SELECT resolved_at FROM payment_incidents WHERE subject='attempt' AND subject_id=$1",[retry.id]);
+    assert.equal(closed.rowCount,1);
+    assert.ok(closed.rows[0].resolved_at);
+    const history=await fetch(baseUrl+"/admin/payments/incidents?history=1",{headers:{Cookie:"akma_admin_session="+createSessionToken(admin.username)}});
+    assert.equal(history.status,200);
+    assert.match(await history.text(),/پرداخت تأیید شده اما سفارش ثبت نشده است/);
+    const resume = () => verify(() => { throw new Error("unexpected bank call"); });
+    assert.ok((await resume()).success);
+    assert.ok((await resume()).success);
+    assert.equal((await db.select().from(orders).where(eq(orders.paymentRefId, refNumber))).length, 1);
+  });
+
+  await test("valid attempt survives expiry and outbox rollback with one durable repair", async () => {
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+    const { intentId } = await startPaidCheckout(customerA.id, snapshot, 100000);
+    await db.update(paymentAttempts).set({ createdAt: new Date(Date.now() - 60000) }).where(eq(paymentAttempts.checkoutIntentId, intentId));
+    await db.update(checkoutIntents).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(checkoutIntents.id, intentId));
+    const [attempt] = await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId, intentId));
+    await pool.query("ALTER TABLE sms_notifications ADD CONSTRAINT test_sms_fault CHECK (payment_attempt_id IS DISTINCT FROM " + Number(attempt.id) + ") NOT VALID");
+    try {
+      const result = await verifyIntentPayment(intentId, attempt.trackId, attempt.provider, async () => ({
+      success: true, resultCode: 100, rawAmountRials: 1000000, refNumber: "LATE-TEST"
+    }));
+      assert.ok(result.success);
+    } finally {
+      await pool.query("ALTER TABLE sms_notifications DROP CONSTRAINT test_sms_fault");
+    }
+    const [saved] = await db.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt.id));
+    assert.equal(saved.rawGatewayResponse.smsPending, true);
+    assert.equal(saved.verifiedRef, "LATE-TEST");
+    assert.ok(saved.orderId);
+    await Promise.all([repairPaidSms(attempt.id), repairPaidSms(attempt.id)]);
+    const queued = await pool.query("SELECT id FROM sms_notifications WHERE payment_attempt_id=$1", [attempt.id]);
+    assert.equal(queued.rowCount, 1);
   });
 
   await test("raw retail HTML exposes Torob fields in head for ordinary and crawler agents", async () => {
@@ -499,9 +631,22 @@ try {
     assert.equal(destination.origin, "https://akmaofficial.ir");
     assert.equal(destination.pathname, "/checkout/result");
     assert.equal(destination.searchParams.get("trackingCode"), "AKM-CANCELED");
-    assert.equal(destination.searchParams.get("status"), "canceled");
+    assert.equal(destination.searchParams.get("status"), "review");
     assert.equal((await db.select().from(paymentAttempts).where(eq(paymentAttempts.trackId, "TRACK-CANCELED")))[0].status, "pending");
     assert.equal((await db.select().from(orders).where(eq(orders.id, order.id)))[0].paymentStatus, "pending");
+  });
+
+  await test("forged cancellation and ambiguous callback identifiers cannot authorise a retry",async()=>{
+    for(const query of ["status=canceled","status=failed&provider=zibal&trackId=TRACK-CANCELED&trackingCode=AKM-CANCELED"]){
+      const page=await fetch(baseUrl+"/checkout/result?"+query,{headers:{Cookie:"akma_customer_session="+createCustomerToken(customerA.phone)}});
+      assert.match(await page.text(),/مجدداً پرداخت نکنید/);
+    }
+    for(const query of ["trackId=one&Authority=two","trackId=one&trackId=two","trackId=one&orderId=other"]){
+      const res=await fetch(baseUrl+"/api/payment/verify?orderId=AKM-CANCELED&"+query,{method:"POST",redirect:"manual"});
+      assert.equal(res.status,303);
+      assert.equal(new URL(res.headers.get("location")).pathname,"/checkout");
+      assert.equal(res.headers.get("cache-control"),"no-store");
+    }
   });
 
   await test("unknown Zarinpal callback fails closed", async () => {
@@ -564,6 +709,23 @@ try {
     assert.ok(["REF-1", "REF-2"].includes(current.paymentRefId)); assert.ok(current.adminNotes.includes("پرداخت دوتایی"));
   });
 
+  await test("legacy reference replay on another track cannot confirm a second charge", async()=>{
+    const [order]=await db.insert(orders).values(orderValues(customerA,"AKM-REF-REPLAY")).returning();
+    const verify=async()=>({success:true,resultCode:100,refNumber:"LEGACY-SHARED",rawAmountRials:1000000,paidAt:new Date()});
+    const [primary,other]=await db.insert(paymentAttempts).values(["pending","superseded"].map(status=>({
+      orderId:order.id,trackId:"REPLAY-"+status,amount:100000,amountRials:1000000,status
+    }))).returning();
+    const check=a=>processOrderPaymentVerification(order.trackingCode,a.trackId,verify);
+    assert.ok((await check(primary)).success);
+    assert.ok((await check(primary)).alreadyPaid);
+    const replay=await check(other);
+    assert.equal(replay.success,false);
+    assert.ok(replay.needsReconciliation);
+    const [saved]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,other.id));
+    assert.equal(saved.status,"needs_reconciliation");
+    assert.equal(saved.rawGatewayResponse.reason,"reference_conflict");
+  });
+
   await test("application OTP concurrency uses PostgreSQL rate limit", async () => {
     const phone = "09129999999";
     await db.insert(customerOtps).values({ phone, otpHash: "seed", expiresAt: new Date(Date.now() + 120000), lastRequestedAt: new Date(Date.now() - 61000), hourlyRequestCount: 4, hourWindowStart: new Date() });
@@ -613,6 +775,63 @@ try {
     assert.equal(messages.length, 1); assert.equal(messages[0].bodyId, 556162);
   });
 
+  await test("payment admin interventions require session, origin and immutable server-side action constraints",async()=>{
+    const {rows:[a]}=await pool.query("SELECT id,order_id FROM payment_attempts WHERE verified_ref='LATE-TEST'");
+    const Cookie="akma_admin_session="+createSessionToken(admin.username);
+    const post=(action,Origin="https://akmaofficial.ir",cookie=Cookie)=>fetch(baseUrl+"/api/admin/payments/action",{
+      method:"POST",redirect:"manual",headers:{Cookie:cookie,Origin},body:new URLSearchParams({id:String(a.id),action,note:"CI-AUDIT"})});
+    assert.equal((await post("note","https://akmaofficial.ir","")).status,401);
+    assert.equal((await post("note","https://invalid.example")).status,403);
+    assert.equal((await post("paid")).status,400);
+    assert.equal((await post("recover")).status,409);
+    assert.equal((await post("note")).status,303);
+    assert.equal((await post("refund_review")).status,303);
+    assert.equal((await post("refund_review")).status,409);
+    const detail=await fetch(baseUrl+"/admin/payments/"+a.id,{headers:{Cookie}});
+    assert.equal(detail.status,200);
+    assert.match(await detail.text(),/CI-AUDIT/);
+    const audit=await pool.query("SELECT actor FROM payment_admin_events WHERE attempt_id=$1",[a.id]);
+    assert.equal(audit.rowCount,2);
+    assert.equal(audit.rows[0].actor,admin.username);
+    assert.equal((await pool.query("SELECT order_id FROM payment_attempts WHERE id=$1",[a.id])).rows[0].order_id,a.order_id);
+  });
+
+  await test("financial summary counts recovery once and separates paid orders without evidence",async()=>{
+    const headers={Cookie:"akma_admin_session="+createSessionToken(admin.username)};
+    const read=async q=>{
+      const response=await fetch(baseUrl+"/api/admin/payments/export?summary=1&page=5&q="+q,{headers});
+      assert.equal(response.status,200);
+      const lines=(await response.text()).trim().split("\n");
+      assert.equal(lines.length,2);
+      return lines[1].replaceAll('"','').split(",");
+    };
+    const recovered=await read("TEST-RECOVERY");
+    assert.deepEqual(recovered.slice(2,7),["1","100000","1","100000","0"]);
+    assert.equal(recovered.at(-1),"1");
+    await db.insert(orders).values(orderValues(customerA,"AKM-REPORT-UNBOUND",{totalAmount:83900,paymentStatus:"paid",orderType:"wholesale"}));
+    const unbound=await read("AKM-REPORT-UNBOUND");
+    assert.deepEqual(unbound.slice(0,7),["نامشخص","عمده","0","0","1","83900","1"]);
+    assert.equal(unbound.at(-1),"0");
+    const page=await fetch(baseUrl+"/admin/payments?q=AKM-REPORT-UNBOUND",{headers});
+    assert.equal(page.status,200);
+    assert.match(await page.text(),/۸۳٬۹۰۰/);
+  });
+
+  await test("payment CSV requires admin and filters verified attempts", async () => {
+    const url = baseUrl + "/api/admin/payments/export?q=LATE-TEST&view=linked";
+    const denied = await fetch(url,{redirect:"manual"});
+    assert.ok([401,403,307].includes(denied.status));
+    const headers = {Cookie: `akma_admin_session=${createSessionToken(admin.username)}`};
+    const response = await fetch(url,{headers});
+    assert.equal(response.status,200);
+    const body = await response.text();
+    assert.match(body,/LATE-TEST/);
+    assert.match(body,/100000,.*دارد|100000",.*دارد/);
+    assert.equal(body.split("\n").length,2);
+    const missing = await fetch(url.replace("linked","missing"),{headers});
+    assert.equal((await missing.text()).split("\n").length,1);
+  });
+
   await test("shipping requires tracking and repeated save is idempotent", async () => {
     const order = (await db.insert(orders).values(orderValues(customerA, "AKM-SMS-SHIPPING")).returning())[0];
     const cookie = `akma_admin_session=${createSessionToken(admin.username)}`;
@@ -647,8 +866,280 @@ try {
     assert.equal(untouched.updatedAt.getTime(), oldDate.getTime(), "historical attempt changed while reconciliation disabled");
     await runWorker("true");
     const claimed = (await db.select().from(paymentAttempts).where(eq(paymentAttempts.id, oldAttempt.id)))[0];
-    assert.ok(claimed.updatedAt.getTime() > oldDate.getTime(), "opt-in reconciliation did not claim pending attempt");
+    assert.equal(claimed.updatedAt.getTime(),oldDate.getTime(),"stale opt-in must not touch legacy orders");
   });
+
+  await test("concurrent independent intents cannot reuse a verified reference",async()=>{
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+
+    const make=async()=>{
+      const {intentId}=await startPaidCheckout(customerA.id,snapshot,100000);
+      const [a]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId,intentId));
+      return a;
+    };
+    const pair=await Promise.all([make(),make()]);
+    const settle=(a,refNumber)=>verifyIntentPayment(a.checkoutIntentId,a.trackId,a.provider,async()=>({
+      success:true,refNumber,resultCode:a.provider==="zibal"?201:101,rawAmountRials:1000000
+    }));
+    const results=await Promise.all(pair.map(a=>settle(a,"CI-REF-RACE")));
+    assert.equal(results.filter(r=>r.success).length,1);
+    assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id='CI-REF-RACE'")).rowCount,1);
+    const conflict=await pool.query("SELECT id FROM payment_attempts WHERE verified_ref='CI-REF-RACE' AND status='needs_reconciliation' AND raw_gateway_response->>'reason'='reference_conflict'");
+    assert.equal(conflict.rowCount,1);
+    await db.insert(orders).values(orderValues(customerA,"AKM-OLD-REF-GUARD",{paymentStatus:"paid",paymentRefId:"CI-OLD-REF"}));
+    const third=await make();
+    assert.equal((await settle(third,"CI-OLD-REF")).success,false);
+    assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id='CI-OLD-REF'")).rowCount,1);
+  });
+
+  if(process.env.GITHUB_ACTIONS==="true" || process.env.AKMA_PAYMENT_BROWSER_TEST==="1"){
+    await test("authenticated payment screens in Chrome at 360, 390 and 1440 pixels",async()=>{
+      const {rows:[row]}=await pool.query("SELECT id FROM payment_attempts WHERE verified_ref='LATE-TEST'");
+      await new Promise((resolve,reject)=>{
+        const child=spawn(process.execPath,["scripts/capture-visual-qa.mjs","--payment-review"],{
+          stdio:["pipe","inherit","inherit"],
+          env:{PATH:process.env.PATH,HOME:process.env.HOME,CHROME_PATH:process.env.CHROME_PATH,
+            AKMA_INTEGRATION_TEST:"1",AKMA_TEST_TRANSPORT:"mock",AKMA_VISUAL_BASE_URL:baseUrl,
+            AKMA_VISUAL_PAYMENT_ID:String(row.id)}
+        });
+        child.once("error",reject);
+        child.once("close",code=>code===0?resolve():reject(new Error("Payment browser test exit "+code)));
+        child.stdin.end(createSessionToken(admin.username));
+      });
+    });
+  }
+
+  await test("legacy payment survives unavailable outbox and two concurrent repairs enqueue once",async()=>{
+    const [order]=await db.insert(orders).values(orderValues(customerA,"AKM-LEGACY-OUTBOX")).returning();
+    const [attempt]=await db.insert(paymentAttempts).values({orderId:order.id,provider:"zibal",trackId:"LEGACY-OUTBOX",amount:100000,amountRials:1000000}).returning();
+    const current=async()=> (await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,attempt.id)))[0];
+    const queued=async()=>db.select().from(smsNotifications).where(eq(smsNotifications.orderId,order.id));
+    await pool.query("ALTER TABLE sms_notifications ADD CONSTRAINT test_legacy_sms CHECK (payment_attempt_id IS DISTINCT FROM "+Number(attempt.id)+") NOT VALID");
+    try {
+      const result=await processOrderPaymentVerification(order.trackingCode,attempt.trackId,async()=>({
+        success:true,resultCode:100,refNumber:"LEGACY-SAFE",rawAmountRials:1000000
+      }),"zibal");
+      assert.ok(result.success);
+      assert.equal((await current()).rawGatewayResponse.smsPending,true);
+      assert.equal((await current()).verifiedRef,"LEGACY-SAFE");
+      assert.equal((await queued()).length,0);
+      assert.equal((await db.select().from(orders).where(eq(orders.id,order.id)))[0].paymentStatus,"paid");
+    } finally { await pool.query("ALTER TABLE sms_notifications DROP CONSTRAINT test_legacy_sms"); }
+    await Promise.all([repairPaidSms(attempt.id),repairPaidSms(attempt.id)]);
+    assert.equal((await current()).rawGatewayResponse.smsPending,false);
+    const messages=await queued();
+    assert.equal(messages.length,1);
+    assert.equal(messages[0].bodyId,556154);
+    assert.equal(messages[0].paymentAttemptId,attempt.id);
+  });
+
+  await test("expired wholesale recovery retains original prices, packs, recipient and timestamp",async()=>{
+    const item={productId:product.id,productName:"Original pack",productImage:"/fixture.webp",price:71500,
+      quantity:3,mode:"wholesale",packCount:3,unitsPerPack:8,totalUnits:24,lineTotal:214500,unitOrPackPrice:71500};
+    const snapshot={orderType:"wholesale",customerName:customerA.name,customerPhone:customerA.phone,
+      customerAddress:"تهران خیابان آزادی پلاک ۱۰۰",customerProvince:"تهران",customerCity:"تهران",
+      postalCode:"1234567890",notes:"historical",items:[item]};
+    const {intentId}=await startPaidCheckout(customerA.id,snapshot,214500);
+    const [a]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId,intentId));
+    const paidAt=new Date("2026-10-12T12:15:00Z");
+    await pool.query("UPDATE checkout_intents SET created_at=$2::timestamp-interval '10 minutes',expires_at=$2::timestamp+interval '15 minutes' WHERE id=$1",[intentId,paidAt]);
+    await pool.query("UPDATE payment_attempts SET created_at=$2::timestamp-interval '5 minutes' WHERE id=$1",[a.id,paidAt]);
+    const [current]=await db.select().from(products).where(eq(products.id,product.id));
+    await db.update(products).set({wholesalePrice:888888}).where(eq(products.id,product.id));
+    try {
+      const result=await verifyIntentPayment(intentId,a.trackId,a.provider,async()=>({
+        success:true,resultCode:100,refNumber:"CI-HISTORIC-PACK",rawAmountRials:2145000,paidAt
+      }),false,true);
+      assert.ok(result.success);
+      const [saved]=await db.select().from(orders).where(eq(orders.trackingCode,result.trackingCode));
+      assert.equal(saved.customerId,customerA.id);
+      for(const field of Object.keys(snapshot)) assert.deepEqual(saved[field],snapshot[field]);
+      assert.equal(saved.totalAmount,214500);
+      assert.equal(saved.paidAt.toISOString(),paidAt.toISOString());
+    } finally { await db.update(products).set({wholesalePrice:current.wholesalePrice}).where(eq(products.id,product.id)); }
+  });
+
+  await test("verified payment with inconsistent basket remains visible and cannot replay",async()=>{
+    const snapshot={orderType:"retail",customerName:customerA.name,customerPhone:customerA.phone,
+      customerAddress:"تهران خیابان آزادی پلاک ۱۰۰",customerProvince:"تهران",customerCity:"تهران",
+      postalCode:"1234567890",notes:"",items:[{productId:product.id,productName:product.name,productImage:"/fixture.webp",quantity:1,price:100000,mode:"retail"}]};
+    const {intentId}=await startPaidCheckout(customerA.id,snapshot,100000);
+    const [a]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId,intentId));
+    await pool.query("UPDATE checkout_intents SET order_data=jsonb_set(order_data,'{items,0,quantity}','2') WHERE id=$1",[intentId]);
+    const check=fn=>verifyIntentPayment(intentId,a.trackId,a.provider,fn);
+    const result=await check(async()=>({success:true,resultCode:100,refNumber:"CI-BASKET",rawAmountRials:1000000}));
+    assert.ok(result.needsReconciliation);
+    assert.ok((await check(()=>{throw new Error("unexpected verification");})).needsReconciliation);
+    const {rows:[row]}=await pool.query("SELECT evidence,reason,order_id,verified_ref FROM payment_review_ledger WHERE id=$1",[a.id]);
+    assert.deepEqual(row,{evidence:true,reason:"snapshot_invalid",order_id:null,verified_ref:"CI-BASKET"});
+    assert.equal((await pool.query("SELECT 1 FROM payment_current_issues WHERE subject='attempt' AND subject_id=$1",[a.id])).rowCount,1);
+  });
+
+  const {runPaymentBatch}=await import("./payment-batch.mjs");
+  const isolatedBatch=async verify=>{
+    const client=await pool.connect();
+    try {return await runPaymentBatch(client,{apply:true,verify});}
+    finally {client.release(true);}
+  };
+  const oldSettings={...process.env};
+  try {
+    process.env.AKMA_INTENT_WORKER="active";
+    process.env.AKMA_PAYMENT_BATCH="1";
+    const pendingFixture=async provider=>{
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+
+      process.env.PAYMENT_PROVIDER=provider;
+      const {intentId}=await startPaidCheckout(customerA.id,snapshot,100000);
+      process.env.PAYMENT_PROVIDER=provider==="zibal"?"zarinpal":"zibal";
+      const {rows:[row]}=await pool.query(`UPDATE payment_attempts SET created_at='2020-01-01'
+        WHERE checkout_intent_id=$1 AND status='pending' RETURNING id,track_id`,[intentId]);
+      return {...row,intentId,provider};
+    };
+    await test("unmarked checkouts reject batch, manual recovery and stale callbacks but accept a live return",async()=>{
+      const a=await pendingFixture("zibal");
+      await pool.query("UPDATE checkout_intents SET recovery_v1=NULL WHERE id=$1",[a.intentId]);
+      const state=async()=> (await pool.query("SELECT * FROM payment_attempts WHERE id=$1",[a.id])).rows[0];
+      const before=await state();
+      const incident=await pool.query(`INSERT INTO payment_incidents(subject,subject_id,kind)
+        VALUES ('attempt',$1,'overdue') RETURNING id`,[a.id]);
+      let calls=0;
+      const verify=async()=>{ calls++; return {success:true,refNumber:"LIVE-RETURN",resultCode:100,rawAmountRials:1000000}; };
+      const client=await pool.connect();
+      try {
+        for(const apply of [false,true]){
+          const result=await runPaymentBatch(client,{apply,attemptId:a.id,verify});
+          assert.equal(apply?result.examined:result.candidatesInBatch,0);
+        }
+      } finally { client.release(true); }
+      const preserved=await pool.query("SELECT resolved_at FROM payment_incidents WHERE id=$1",[incident.rows[0].id]);
+      assert.equal(preserved.rows[0].resolved_at,null,"excluded payment must not be silently resolved");
+      const post=await fetch(baseUrl+"/api/admin/payments/action",{method:"POST",redirect:"manual",
+        headers:{Cookie:"akma_admin_session="+createSessionToken(admin.username),Origin:"https://akmaofficial.ir"},
+        body:new URLSearchParams({id:String(a.id),action:"recover"})});
+      assert.equal(post.status,409);
+      for(const flags of [[true,false],[false,true]]){
+        assert.ok((await verifyIntentPayment(a.intentId,a.track_id,a.provider,verify,...flags)).needsReconciliation);
+      }
+      assert.equal(calls,0);
+      assert.deepEqual(await state(),before);
+      assert.ok((await verifyIntentPayment(a.intentId,a.track_id,a.provider,verify)).success);
+      assert.equal(calls,1);
+      const stale=await pendingFixture("zarinpal");
+      await pool.query("UPDATE checkout_intents SET recovery_v1=NULL,expires_at=now()-interval '1 hour' WHERE id=$1",[stale.intentId]);
+      assert.ok((await verifyIntentPayment(stale.intentId,stale.track_id,stale.provider,verify)).needsReconciliation);
+      assert.equal(calls,1);
+      assert.equal((await pool.query("SELECT 1 FROM payment_rechecks WHERE attempt_id=ANY($1::int[])",[[a.id,stale.id]])).rowCount,0);
+    });
+    for(const provider of ["zibal","zarinpal"]){
+      await test(provider+" worker discovers payment without callback after provider switch",async()=>{
+        const a=await pendingFixture(provider);
+        const calls=[];
+        const result=await isolatedBatch(async(track,amount,stored)=>{
+          calls.push([track,amount,stored]);
+          return {success:true,resultCode:100,refNumber:"NO-CALLBACK-"+provider,rawAmountRials:1000000};
+        });
+        assert.deepEqual(calls,[[a.track_id,100000,provider]]);
+        assert.deepEqual(result,{examined:1,resolved:1,errors:0});
+        const {rows}=await pool.query(`SELECT o.total_amount,a.raw_gateway_response->>'finalizedBy' AS source
+          FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
+          JOIN orders o ON a.order_id=o.id AND i.order_id=o.id
+          WHERE a.id=$1 AND a.status='paid' AND o.payment_status='paid' AND o.payment_ref_id=$2`,
+          [a.id,"NO-CALLBACK-"+provider]);
+        assert.equal(rows.length,1);
+        assert.equal(Number(rows[0].total_amount),100000);
+        assert.equal(rows[0].source,"worker");
+      });
+    }
+    await test("worker resumes expired claim while administrator and callback race to settle",async()=>{
+      const a=await pendingFixture("zibal");
+      await pool.query(`INSERT INTO payment_rechecks(attempt_id,tries,next_check) VALUES($1,1,'2019-01-01')`,[a.id]);
+      await pool.query("INSERT INTO payment_check_events(attempt_id,sequence) VALUES($1,1)",[a.id]);
+      const evidence=async()=>({success:true,resultCode:201,refNumber:"RESTART-RACE",rawAmountRials:1000000});
+      let busy,others;
+      const result=await isolatedBatch(async()=>{
+        busy=await isolatedBatch(evidence);
+        others=await Promise.all([false,true].map(admin=>verifyIntentPayment(a.intentId,a.track_id,a.provider,evidence,admin)));
+        return evidence();
+      });
+      assert.deepEqual(busy,{busy:true});
+      assert.ok(others.every(x=>x.success));
+      assert.equal(result.resolved,1);
+      const {rows}=await pool.query("SELECT id FROM orders WHERE payment_ref_id='RESTART-RACE'");
+      assert.equal(rows.length,1);
+      assert.equal((await pool.query("SELECT id FROM sms_notifications WHERE order_id=$1 AND kind='payment_success'",[rows[0].id])).rowCount,1);
+      assert.equal((await pool.query("SELECT sequence FROM payment_check_events WHERE attempt_id=$1 AND outcome='resolved'",[a.id])).rows[0].sequence,2);
+    });
+    for (const same of [true,false]) await test("late payment on paid checkout, same reference="+same,async()=>{
+      const a=await pendingFixture("zibal");
+      const ref="LATE-FIRST-"+a.id;
+      const verify=async()=>({success:true,resultCode:100,refNumber:ref,rawAmountRials:1000000});
+      assert.ok((await verifyIntentPayment(a.intentId,a.track_id,a.provider,verify)).success);
+      const [second]=await db.insert(paymentAttempts).values({checkoutIntentId:a.intentId,provider:"zibal",
+        trackId:"LATE-SECOND-"+a.id,amount:100000,amountRials:1000000,status:"failed"}).returning();
+      const check=fn=>verifyIntentPayment(a.intentId,second.trackId,a.provider,fn);
+      assert.ok((await check(async()=>({...await verify(),refNumber:same?ref:ref+"-2"}))).needsReconciliation);
+      let calls=0;
+      await check(async()=>{calls++;return verify()});
+      assert.equal(calls,0);
+      const [row]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,second.id));
+      assert.equal(row.status,same?"needs_reconciliation":"duplicate_paid");
+      if(same) assert.equal(row.rawGatewayResponse.reason,"reference_conflict");
+      assert.equal(row.orderId,null);
+      assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id IN ($1,$2)",[ref,ref+"-2"])).rowCount,1);
+    });
+    await test("incident storage failure cannot publish a healthy worker heartbeat",async()=>{
+      const client=await pool.connect();
+      try {
+        const health=async()=> (await client.query(
+          "SELECT failures,succeeded::text FROM payment_worker_health WHERE singleton")).rows[0];
+        const before=await health();
+        // Shadow the incident view only for this isolated connection.
+        await client.query("CREATE TEMP TABLE payment_current_issues (invalid_column integer)");
+        await assert.rejects(runPaymentBatch(client,{apply:true,verify:async()=>({success:false})}),
+          err=>err.code==="42703");
+        const after=await health();
+        assert.equal(after.failures,before.failures+1);
+        assert.equal(after.succeeded,before.succeeded);
+      } finally {client.release(true);}
+    });
+    await test("targeted preview and recovery never substitute another pending attempt",async()=>{
+      const other=await pendingFixture("zibal");
+      const chosen=await pendingFixture("zarinpal");
+      const calls=[];
+      const run=async(apply,attemptId=chosen.id)=>{
+        const client=await pool.connect();
+        try {
+          return await runPaymentBatch(client,{apply,attemptId,verify:async track=>{
+            calls.push(track);
+            return {success:true,resultCode:100,refNumber:"TARGETED-CI",rawAmountRials:1000000};
+          }});
+        } finally {client.release(true);}
+      };
+      const preview=await run(false);
+      assert.deepEqual(preview.candidates,[{id:chosen.id,provider:"zarinpal",status:"pending",expired:false}]);
+      assert.equal(calls.length,0);
+      assert.equal((await pool.query("SELECT 1 FROM payment_rechecks WHERE attempt_id=$1",[chosen.id])).rowCount,0);
+      await assert.rejects(run(true,0));
+      assert.equal((await run(true)).resolved,1);
+      assert.equal((await run(true)).examined,0);
+      assert.deepEqual(calls,[chosen.track_id]);
+      assert.equal((await pool.query("SELECT status FROM payment_attempts WHERE id=$1",[other.id])).rows[0].status,"pending");
+      const results=await pool.query(await readFile("ops/payment-audit.sql","utf8"));
+      assert.equal(results.at(-1).command,"ROLLBACK");
+      assert.equal(results.at(-2).rows[0].duplicate_paid_intent_groups,"0");
+      assert.equal(results.at(-3).rows[0].duplicate_paid_reference_groups,"0");
+    });
+  } finally {
+    for(const key of ["AKMA_INTENT_WORKER","AKMA_PAYMENT_BATCH","PAYMENT_PROVIDER"]){
+      if(oldSettings[key]===undefined) delete process.env[key]; else process.env[key]=oldSettings[key];
+    }
+  }
 
   await test("application writes prove no memory fallback", async () => {
     assert.ok((await db.select().from(orders)).length); assert.ok((await db.select().from(paymentAttempts)).length);

@@ -1,3 +1,4 @@
+import { referenceInUse } from "./payment-reference";
 /**
  * Akma Official - Production Payment Gateway Integration (Zibal + Zarinpal)
  * Supports real online payment requests, relational payment attempts tracking,
@@ -9,7 +10,7 @@ import { assertMemoryStoreAllowed, db } from "@/db";
 import { orders, paymentAttempts, type OrderRow, type PaymentAttemptRow } from "@/db/schema";
 import { and, eq, ne } from "drizzle-orm";
 import { getMemoryStore, getMemoryPaymentAttempts, getOrderByTrackingCode } from "./store";
-import { enqueueOrderSms } from "./sms-outbox";
+import { enqueueOrderSms, scheduleCommittedPaymentSms } from "./sms-outbox";
 
 function integrationMockEnabled(): boolean {
   if (process.env.AKMA_INTEGRATION_TEST !== "1") return false;
@@ -58,10 +59,13 @@ export interface PaymentVerifyResult {
   paidAt?: Date;
   alreadyVerified?: boolean;
   confirmedFailure?: boolean;
+  invalidEvidence?: boolean;
+  unavailable?: boolean;
   error?: string;
 }
 
 export interface OrderPaymentProcessResult {
+  needsReconciliation?: boolean;
   success: boolean;
   alreadyPaid?: boolean;
   duplicatePaid?: boolean;
@@ -175,14 +179,14 @@ export async function createZibalPayment(order: {
     }
 
     const message = data?.message || `خطای درگاه زیبال (کد: ${data?.result})`;
-    console.error("[PAYMENT] Zibal request returned error:", data);
+    console.error("[PAYMENT] Zibal request rejected");
     return {
       success: false,
       provider: "zibal",
       error: message,
     };
-  } catch (err: unknown) {
-    console.error("[PAYMENT] Failed to reach Zibal API:", err);
+  } catch {
+    console.error("[PAYMENT] Failed to reach Zibal API");
     return {
       success: false,
       provider: "zibal",
@@ -231,8 +235,8 @@ export async function createZarinpalPayment(order: PaymentOrder): Promise<Paymen
     }
     console.error("[PAYMENT] Zarinpal request rejected:", { status: res.status, code: data?.code ?? payload?.errors?.code });
     return { success: false, provider: "zarinpal", error: "خطا در اتصال به درگاه پرداخت" };
-  } catch (error) {
-    console.error("[PAYMENT] Failed to reach Zarinpal API:", error);
+  } catch {
+    console.error("[PAYMENT] Failed to reach Zarinpal API");
     return { success: false, provider: "zarinpal", error: "خطا در اتصال به درگاه پرداخت" };
   }
 }
@@ -246,6 +250,23 @@ export async function createPayment(order: PaymentOrder, provider = getConfigure
  * Result 100 = Transaction successful.
  * Result 201 = Already verified (idempotent success).
  */
+function decimal(value:unknown):number {
+  if(typeof value!=="number" && !(typeof value==="string" && /^-?\d+$/.test(value))) return NaN;
+  const n=Number(value);
+  return Number.isSafeInteger(n)?n:NaN;
+}
+
+function reference(value:unknown):string|undefined {
+  if(typeof value==="number") return Number.isSafeInteger(value) && value>0 ? String(value):undefined;
+  if(typeof value!=="string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(value) ||
+     /^(0+|null|undefined|false|true|nan|-\d+)$/i.test(value)) return undefined;
+  return value;
+}
+
+function invalidEvidence(resultCode:number):PaymentVerifyResult {
+  return {success:false,resultCode,invalidEvidence:true,error:"اطلاعات تأیید پرداخت نیازمند بررسی است"};
+}
+
 export async function verifyZibalPayment(trackId: string): Promise<PaymentVerifyResult> {
   if (integrationMockEnabled()) {
     if (process.env.AKMA_TEST_TRANSPORT !== "mock") {
@@ -257,30 +278,34 @@ export async function verifyZibalPayment(trackId: string): Promise<PaymentVerify
 
   try {
     const res = await fetch("https://gateway.zibal.ir/v1/verify", {
+      signal: AbortSignal.timeout(10000), redirect: "error",
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         merchant,
-        trackId: Number(trackId) || trackId,
+        trackId: String(decimal(trackId))===trackId && decimal(trackId)>0 ? decimal(trackId) : trackId,
       }),
     });
 
     const data = await res.json();
-    const resultCode = Number(data?.result);
+    const resultCode = decimal(data?.result);
+    if(!res.ok) return {success:false,resultCode:-1,unavailable:true};
+    if(data?.trackId!==undefined && reference(data.trackId)!==trackId) return invalidEvidence(resultCode);
 
-    if (resultCode === 100 || resultCode === 201) {
-      const rawAmount = data?.amount;
-      const numRials = typeof rawAmount === "number" ? rawAmount : Number(rawAmount);
-      const validAmountRials = !isNaN(numRials) && numRials > 0 ? numRials : undefined;
+    if (res.ok && (resultCode === 100 || resultCode === 201)) {
+      const validAmountRials=decimal(data?.amount);
+      const refNumber=reference(data.refNumber);
+      if(!refNumber || !(validAmountRials>0) || validAmountRials%10!==0) return invalidEvidence(resultCode);
+      const paidAt=typeof data.paidAt==="string" ? new Date(data.paidAt) : undefined;
 
       return {
         success: true,
         resultCode,
-        refNumber: data.refNumber ? String(data.refNumber) : `REF-${trackId}`,
+        refNumber,
         rawAmountRials: validAmountRials,
-        amountTomans: validAmountRials !== undefined ? Math.round(validAmountRials / 10) : undefined,
+        amountTomans: validAmountRials / 10,
         cardNumber: data.cardNumber || undefined,
-        paidAt: data.paidAt ? new Date(data.paidAt) : new Date(),
+        paidAt: paidAt && Number.isFinite(paidAt.getTime()) ? paidAt : undefined,
         alreadyVerified: resultCode === 201,
       };
     }
@@ -288,14 +313,14 @@ export async function verifyZibalPayment(trackId: string): Promise<PaymentVerify
     return {
       success: false,
       resultCode,
-      confirmedFailure: resultCode === 202 && [3, 4, 5, 6, 8, 9, 10, 11, 12].includes(Number(data?.status)),
-      error: data?.message || `تراکنش ناموفق بود یا لغو گردید (کد: ${resultCode})`,
+      confirmedFailure: res.ok && resultCode === 202 && [3, 4, 5, 6, 8, 9, 10, 11, 12].includes(decimal(data?.status)),
+      error: `تراکنش ناموفق بود یا لغو گردید (کد: ${resultCode})`,
     };
-  } catch (err: unknown) {
-    console.error("[PAYMENT] Zibal verification failed:", err);
+  } catch {
+    console.error("[PAYMENT] Zibal verification failed");
     return {
       success: false,
-      resultCode: -1,
+      resultCode: -1, unavailable:true,
       error: "خطا در استعلام وضعیت پرداخت از بانک",
     };
   }
@@ -310,18 +335,24 @@ export async function verifyZarinpalPayment(authority: string, expectedAmountTom
   const merchantId = getZarinpalMerchantId();
   try {
     const res = await fetch(ZARINPAL_VERIFY_ENDPOINT, {
+      signal: AbortSignal.timeout(10000), redirect: "error",
       method: "POST",
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: JSON.stringify({ merchant_id: merchantId, amount: amountRials, authority }),
     });
     const payload = await res.json();
     const data = payload?.data;
-    const resultCode = Number(data?.code ?? payload?.errors?.code ?? -1);
-    if (res.ok && (resultCode === 100 || resultCode === 101) && data?.ref_id !== undefined) {
+    const resultCode = decimal(data?.code ?? payload?.errors?.code ?? -1);
+    if(!res.ok) return {success:false,resultCode:-1,unavailable:true};
+    if (resultCode === 100 || resultCode === 101) {
+      const refNumber=reference(data?.ref_id);
+      if(!refNumber || decimal(data?.code)!==resultCode ||
+          (data.authority!==undefined && data.authority!==authority) ||
+          (data.amount!==undefined && decimal(data.amount)!==amountRials)) return invalidEvidence(resultCode);
       return {
         success: true,
         resultCode,
-        refNumber: String(data.ref_id),
+        refNumber,
         // Zarinpal v4 verifies the exact amount supplied by the merchant but does not
         // echo it in the response. Preserve that server-trusted IRR amount for the
         // common strict settlement comparison; never source it from callback data.
@@ -333,9 +364,9 @@ export async function verifyZarinpalPayment(authority: string, expectedAmountTom
       };
     }
     return { success: false, resultCode, error: "تأیید پرداخت ناموفق بود" };
-  } catch (error) {
-    console.error("[PAYMENT] Zarinpal verification failed:", error);
-    return { success: false, resultCode: -1, error: "خطا در استعلام وضعیت پرداخت از بانک" };
+  } catch {
+    console.error("[PAYMENT] Zarinpal verification failed");
+    return { success: false, resultCode: -1, unavailable:true, error: "خطا در استعلام وضعیت پرداخت از بانک" };
   }
 }
 
@@ -717,16 +748,22 @@ export async function processOrderPaymentVerification(
     ? await mockVerifyOverride(cleanTrackId, order.totalAmount, provider)
     : await verifyPayment(provider, cleanTrackId, order.totalAmount);
 
+  if (verifyRes.invalidEvidence) {
+    if(db) await db.update(paymentAttempts).set({status:"needs_reconciliation",
+      rawGatewayResponse:{reason:"invalid_gateway_evidence",resultCode:verifyRes.resultCode},updatedAt:new Date()
+    }).where(and(eq(paymentAttempts.id,attempt.id),eq(paymentAttempts.status,"pending")));
+    return {success:false,needsReconciliation:true,error:"اطلاعات درگاه نیازمند بررسی است"};
+  }
   if (!verifyRes.success) {
     // Transport errors and ambiguous provider codes remain pending for later verification.
     if (!verifyRes.confirmedFailure) {
-      return { success: false, error: verifyRes.error || "خطا در استعلام وضعیت پرداخت" };
+      return { success: false, needsReconciliation:true, error: verifyRes.error || "خطا در استعلام وضعیت پرداخت" };
     }
     if (db || process.env.DATABASE_URL) {
       await db!.transaction(async (tx: any) => {
         const freshOrder = (await tx.select().from(orders).where(eq(orders.id, order.id)).for("update").limit(1))[0];
         const freshAttempt = (await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt!.id)).for("update").limit(1))[0];
-        if (!freshOrder || !freshAttempt || freshOrder.paymentStatus === "paid" || freshAttempt.status === "paid" || freshAttempt.status === "duplicate_paid") return;
+        if (!freshOrder || !freshAttempt || freshOrder.paymentStatus === "paid" || freshAttempt.status !== "pending") return;
         await tx.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: safeGatewayMetadata(verifyRes), updatedAt: new Date() }).where(eq(paymentAttempts.id, freshAttempt.id));
         await enqueueOrderSms(tx, "payment_failed", freshOrder, `payment-failed:${freshAttempt.id}`, freshAttempt.id);
       });
@@ -743,7 +780,9 @@ export async function processOrderPaymentVerification(
 
   // 4. FAIL CLOSED: Reject if the provider result has no valid normalized amount
   if (typeof verifyRes.rawAmountRials !== "number" || isNaN(verifyRes.rawAmountRials) || verifyRes.rawAmountRials <= 0) {
-    if (db) await db.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: safeGatewayMetadata({ ...verifyRes, error: "invalid_or_missing_amount" }), updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+    if (db) await db.update(paymentAttempts).set({ status: "needs_reconciliation",
+      rawGatewayResponse: { ...safeGatewayMetadata(verifyRes), reason:"amount_or_reference_mismatch" }, updatedAt:new Date()
+    }).where(and(eq(paymentAttempts.id,attempt.id),eq(paymentAttempts.status,"pending")));
     return {
       success: false,
       error: "مبلغ دریافتی از درگاه پرداخت نامعتبر یا ناموجود است.",
@@ -753,14 +792,22 @@ export async function processOrderPaymentVerification(
   // 5. Verify returned payment amount exactly matches order total in Rials (orderTotalTomans * 10)
   const expectedRials = Math.round(Number(order.totalAmount) * 10);
   if (verifyRes.rawAmountRials !== expectedRials) {
-    if (db) await db.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: safeGatewayMetadata({ ...verifyRes, error: "amount_mismatch" }), updatedAt: new Date() }).where(eq(paymentAttempts.id, attempt.id));
+    if (db) await db.update(paymentAttempts).set({ status: "needs_reconciliation",
+      rawGatewayResponse: { ...safeGatewayMetadata(verifyRes), reason:"amount_or_reference_mismatch" }, updatedAt:new Date()
+    }).where(and(eq(paymentAttempts.id,attempt.id),eq(paymentAttempts.status,"pending")));
     return {
       success: false,
       error: `مبلغ پرداخت‌شده (${verifyRes.rawAmountRials} ریال) با مبلغ کل سفارش (${expectedRials} ریال) مغایرت دارد.`,
     };
   }
 
-  const verifiedRefNumber = verifyRes.refNumber || `REF-${cleanTrackId}`;
+  const verifiedRefNumber = verifyRes.refNumber?.trim();
+  if (!verifiedRefNumber) {
+    if (db) await db.update(paymentAttempts).set({
+      status: "needs_reconciliation", rawGatewayResponse: { reason: "missing_reference" }, updatedAt: new Date(),
+    }).where(and(eq(paymentAttempts.id, attempt.id), eq(paymentAttempts.status, "pending")));
+    return { success: false, needsReconciliation: true, error: "کد مرجع پرداخت نیازمند بررسی است" };
+  }
   const now = verifyRes.paidAt || new Date();
 
   // 6. Database Transaction with row-level locking (FOR UPDATE) to prevent race conditions
@@ -795,11 +842,18 @@ export async function processOrderPaymentVerification(
 
         // Handle Already Paid / Duplicate Charges
         if (freshOrder.paymentStatus === "paid") {
-          if (
-            freshAttempt.verifiedRef === verifiedRefNumber ||
-            freshOrder.paymentRefId === verifiedRefNumber ||
-            freshOrder.paymentTrackId === cleanTrackId
-          ) {
+          if (freshAttempt.orderId!==freshOrder.id || freshAttempt.trackId!==cleanTrackId ||
+              freshAttempt.provider!==attempt!.provider || freshOrder.totalAmount!==order.totalAmount ||
+              freshAttempt.amount!==freshOrder.totalAmount || freshAttempt.amountRials!==verifyRes.rawAmountRials ||
+              freshAttempt.status==="needs_reconciliation") {
+            return {success:false,needsReconciliation:true,error:"تراکنش نیازمند بررسی است"};
+          }
+          if (freshAttempt.status === "duplicate_paid" && freshAttempt.verifiedRef === verifiedRefNumber) {
+            return {success:true,alreadyPaid:true,duplicatePaid:true,refNumber:verifiedRefNumber,
+              amount:freshOrder.totalAmount,paidAt:freshAttempt.updatedAt};
+          }
+          if (freshAttempt.status === "paid" && freshAttempt.verifiedRef === verifiedRefNumber &&
+              freshOrder.paymentRefId === verifiedRefNumber && freshOrder.paymentTrackId === cleanTrackId) {
             return {
               success: true,
               alreadyPaid: true,
@@ -807,6 +861,16 @@ export async function processOrderPaymentVerification(
               amount: freshOrder.totalAmount,
               paidAt: freshOrder.paidAt || freshOrder.updatedAt,
             };
+          }
+
+          if (freshAttempt.status === "paid" || freshAttempt.status === "duplicate_paid" || freshAttempt.verifiedRef) {
+            return {success:false,needsReconciliation:true,error:"سوابق پرداخت نیازمند بررسی است"};
+          }
+          if (freshOrder.paymentTrackId === cleanTrackId || await referenceInUse(tx,freshAttempt.provider,verifiedRefNumber,freshAttempt.id)) {
+            await tx.update(paymentAttempts).set({status:"needs_reconciliation",updatedAt:new Date(),
+              rawGatewayResponse:{...safeGatewayMetadata(verifyRes),reason:"reference_conflict"}
+            }).where(eq(paymentAttempts.id,freshAttempt.id));
+            return {success:false,needsReconciliation:true,error:"شماره مرجع قبلاً استفاده شده است"};
           }
 
           // DUPLICATE CHARGE ESCALATION
@@ -836,13 +900,25 @@ export async function processOrderPaymentVerification(
           };
         }
 
+        if (freshAttempt.orderId!==freshOrder.id || freshAttempt.trackId!==cleanTrackId ||
+            freshAttempt.provider!==attempt!.provider || freshOrder.totalAmount!==order.totalAmount ||
+            freshAttempt.amount!==freshOrder.totalAmount || freshAttempt.amountRials!==verifyRes.rawAmountRials ||
+            freshAttempt.status==="paid" || freshAttempt.status==="duplicate_paid" || freshAttempt.status==="needs_reconciliation") {
+          return {success:false,needsReconciliation:true,error:"تراکنش نیازمند بررسی است"};
+        }
+        if (await referenceInUse(tx,freshAttempt.provider,verifiedRefNumber,freshAttempt.id)) {
+          await tx.update(paymentAttempts).set({status:"needs_reconciliation",updatedAt:new Date(),
+            rawGatewayResponse:{...safeGatewayMetadata(verifyRes),reason:"reference_conflict"}
+          }).where(eq(paymentAttempts.id,freshAttempt.id));
+          return {success:false,needsReconciliation:true,error:"شماره مرجع قبلاً استفاده شده است"};
+        }
         // Fresh Order Settlement
         await tx
           .update(paymentAttempts)
           .set({
             status: "paid",
             verifiedRef: verifiedRefNumber,
-            rawGatewayResponse: safeGatewayMetadata(verifyRes),
+            rawGatewayResponse: { ...safeGatewayMetadata(verifyRes), smsPending: freshOrder.status !== "cancelled" },
             updatedAt: now,
           })
           .where(eq(paymentAttempts.id, freshAttempt.id));
@@ -858,9 +934,7 @@ export async function processOrderPaymentVerification(
           })
           .where(eq(orders.id, freshOrder.id));
 
-        if (freshOrder.status !== "cancelled") {
-          await enqueueOrderSms(tx, "payment_success", { ...freshOrder, paymentStatus: "paid" }, `payment-success:${freshOrder.id}`, freshAttempt.id);
-        }
+
 
         return {
           success: true,
@@ -871,9 +945,10 @@ export async function processOrderPaymentVerification(
         };
       });
 
+      if (txResult.success && !txResult.alreadyPaid) await scheduleCommittedPaymentSms(attempt.id);
       return txResult;
-    } catch (err) {
-      console.error("Payment verification transaction failed:", err);
+    } catch {
+      console.error("Payment verification transaction failed");
       return { success: false, error: "خطا در ثبت وضعیت پرداخت در پایگاه داده" };
     }
   }

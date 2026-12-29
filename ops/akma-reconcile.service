@@ -1,0 +1,14 @@
+[Unit]
+Description=AKMA payment reconciliation
+After=network-online.target
+[Service]
+Type=oneshot
+User=akma
+WorkingDirectory=/srv/akma/current
+EnvironmentFile=/srv/akma/shared/.env
+ExecStart=/usr/bin/node --import tsx scripts/reconcile-payments.mjs --apply
+TimeoutStartSec=90
+NoNewPrivileges=yes
+PrivateTmp=true
+MemoryMax=384M
+Nice=10

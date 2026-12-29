@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAllProducts, calculateProductPricing } from "@/lib/store";
 import { normalizePhone, toEnDigits } from "@/lib/format";
 import { getCurrentCustomer } from "@/lib/customer-auth";
-import { startPaidCheckout } from "@/lib/paid-checkout";
+import { reserveCheckout } from "@/lib/paid-checkout";
 import type { OrderItem } from "@/db/schema";
 import { getWholesalePackConfig, isPositiveSafeInteger } from "@/lib/pricing";
 import { getProductImages } from "@/lib/product-media";
@@ -137,6 +137,9 @@ export async function POST(req: NextRequest) {
 
       // Compute trusted unit price strictly server-side
       const pricing = calculateProductPricing(product, qty, itemMode);
+      if (!isPositiveSafeInteger(pricing.unitPrice) || !isPositiveSafeInteger(pricing.lineTotal)) {
+        return NextResponse.json({ error: "قیمت کالا معتبر نیست" }, { status: 400 });
+      }
       const pack = getWholesalePackConfig(product);
       const productImages = getProductImages(product, itemMode);
       const retailUnitLabel = product.retailUnitLabel?.trim() || "عدد";
@@ -169,7 +172,7 @@ export async function POST(req: NextRequest) {
     if (!Number.isSafeInteger(totalAmount) || totalAmount <= 0) {
       return NextResponse.json({ error: "مبلغ قابل پرداخت باید مثبت و معتبر باشد" }, { status: 400 });
     }
-    const checkout = await startPaidCheckout(customer.id, {
+    const checkout = await reserveCheckout(customer.id, {
       orderType,
       customerName,
       customerPhone,
@@ -181,13 +184,12 @@ export async function POST(req: NextRequest) {
       items: validatedItems,
     }, totalAmount);
 
+    if(!checkout.paymentLink) return NextResponse.json({review:true,intentId:checkout.intentId},{status:409});
     return NextResponse.json({ ok: true, intentId: checkout.intentId,
       paymentLink: checkout.paymentLink, totalAmount: checkout.totalAmount });
-  } catch (error: unknown) {
-    console.error("Order creation failed:", error);
-    const msg = error instanceof Error && !/MERCHANT|PAYMENT_PROVIDER|پیکربندی/.test(error.message)
-      ? error.message
-      : "خطا در اتصال به درگاه پرداخت";
+  } catch {
+    console.error("Order creation failed");
+    const msg = "خطا در اتصال به درگاه پرداخت";
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

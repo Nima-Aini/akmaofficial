@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { cookies } from "next/headers";
 import { assertMemoryStoreAllowed, db } from "@/db";
 import { customerUsers, customerOtps, orders, type CustomerUserRow, type OrderRow } from "@/db/schema";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, or, sql } from "drizzle-orm";
 import { normalizePhone, toEnDigits } from "./format";
 import { getAllOrders } from "./store";
 import { generateSecureOtp, sendOtpSms } from "./sms";
@@ -509,14 +509,14 @@ export async function updateCustomerProfile(
   return null;
 }
 
-export async function getCustomerOrders(phoneOrId: string | number): Promise<OrderRow[]> {
-  const phoneNorm = typeof phoneOrId === "string" ? normalizePhone(phoneOrId) : null;
+export async function getCustomerOrders(phoneOrId: string | number, legacyPhone?: string): Promise<OrderRow[]> {
+  const phoneNorm = typeof phoneOrId === "string" ? normalizePhone(phoneOrId) : legacyPhone ? normalizePhone(legacyPhone) : null;
   const idNum = typeof phoneOrId === "number" ? phoneOrId : null;
 
   if (db || process.env.DATABASE_URL) {
     try {
       const condition = idNum
-        ? eq(orders.customerId, idNum)
+        ? or(eq(orders.customerId, idNum), phoneNorm ? and(isNull(orders.customerId), eq(orders.customerPhone, phoneNorm)) : undefined)
         : eq(orders.customerPhone, phoneNorm || "");
       return await db!
         .select()
@@ -533,7 +533,7 @@ export async function getCustomerOrders(phoneOrId: string | number): Promise<Ord
 
   const all = await getAllOrders();
   return all.filter((o) => {
-    if (idNum && o.customerId === idNum) return true;
+    if (idNum && o.customerId != null) return o.customerId === idNum;
     if (phoneNorm && normalizePhone(o.customerPhone) === phoneNorm) return true;
     return false;
   });

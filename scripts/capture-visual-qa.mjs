@@ -6,6 +6,15 @@ import path from "node:path";
 
 const baseUrl = process.env.AKMA_VISUAL_BASE_URL ?? "http://127.0.0.1:34591";
 if (new URL(baseUrl).hostname !== "127.0.0.1") throw new Error("Visual capture must target the isolated local server.");
+const adminCapture=process.argv.includes("--payment-review");
+let session="";
+if(adminCapture){
+  assert.equal(process.env.AKMA_INTEGRATION_TEST,"1");
+  assert.equal(process.env.AKMA_TEST_TRANSPORT,"mock");
+  assert.match(baseUrl,/^http:\/\/127\.0\.0\.1:\d+$/);
+  for await (const chunk of process.stdin) session+=chunk;
+  assert.ok(session.length>20);
+}
 const output = path.resolve("visual-screenshots");
 await mkdir(output, { recursive: true });
 const profile = await mkdtemp(path.join(os.tmpdir(), "akma-visual-chrome-"));
@@ -61,6 +70,11 @@ async function capture(port, name, url, width) {
     await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 768 });
     await send("Emulation.setScrollbarsHidden", { hidden: true });
     await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    if(adminCapture){
+      await send("Network.enable");
+      const cookie=await send("Network.setCookie",{name:"akma_admin_session",value:session,url:baseUrl,path:"/",httpOnly:true,sameSite:"Strict"});
+      assert.ok(cookie.success);
+    }
     const navigation = await send("Page.navigate", { url });
     assert.ok(!navigation.errorText, `${name}: navigation failed: ${navigation.errorText}`);
     // The isolated database contains 13 catalog items and 8 featured retail items.
@@ -68,9 +82,9 @@ async function capture(port, name, url, width) {
     const expectedCards = name.includes("catalog") ? 13 : name === "home" ? 8 : 0;
     let page;
     for (let attempt = 0; attempt < 300; attempt++) {
-      const response = await send("Runtime.evaluate", { expression: `({ready:document.readyState,url:location.href,bodyChars:document.body?.innerText.length ?? 0,width:innerWidth,scrollWidth:document.documentElement.scrollWidth,cards:document.querySelectorAll('[data-responsive-product-media]').length,gallery:document.querySelectorAll('[data-responsive-product-gallery]').length})`, returnByValue: true });
+      const response = await send("Runtime.evaluate", { expression: `({adminReady:!!document.querySelector('main[dir="rtl"] h1'),ready:document.readyState,url:location.href,bodyChars:document.body?.innerText.length ?? 0,width:innerWidth,scrollWidth:document.documentElement.scrollWidth,cards:document.querySelectorAll('[data-responsive-product-media]').length,gallery:document.querySelectorAll('[data-responsive-product-gallery]').length})`, returnByValue: true });
       page = response.result?.value;
-      if (page?.ready !== "loading" && page?.url === url && page.bodyChars > 100 && page.cards >= expectedCards && (name === "home" || page.cards > 0 || page.gallery > 0)) break;
+      if (page?.ready !== "loading" && page?.url === url && page.bodyChars > 100 && page.cards >= expectedCards && ((adminCapture && page.adminReady) || name === "home" || page.cards > 0 || page.gallery > 0)) break;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
     assert.ok(page?.ready !== "loading" && page?.url === url && page.bodyChars > 100, `${name}: page content did not load (${JSON.stringify(page)})`);
@@ -81,6 +95,29 @@ async function capture(port, name, url, width) {
     if (name.includes("detail")) assert.ok(page.gallery > 0, `${name}: missing product gallery`);
     await send("Runtime.evaluate", { expression: "document.fonts.ready.then(() => true)", awaitPromise: true });
     await new Promise((resolve) => setTimeout(resolve, 350));
+    if(adminCapture){
+      const probe=await send("Runtime.evaluate",{expression:`(async()=>{
+        const main=document.querySelector('main[dir="rtl"]');
+        if(!main) return {};
+        for(const el of main.querySelectorAll('details')) el.open=true;
+        await document.fonts.ready;
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+        return {
+          rtl:getComputedStyle(main).direction==='rtl',
+          ledger:main.innerText.includes('گزارش مغایرت‌های مالی') && !!main.querySelector('select[name=provider]') &&
+            main.innerText.includes('LATE-TEST') && main.querySelectorAll('a[href*="/api/admin/payments/export"]').length===2,
+          transaction:main.innerText.includes('CI-AUDIT') && main.innerText.includes('سبد خرید اولیه') &&
+            !!main.querySelector('textarea[name=note]') && !main.querySelector('button[value=recover]'),
+          history:main.innerText.includes('تاریخچه هشدار') && main.innerText.includes('پرداخت تأیید شده اما سفارش ثبت نشده است'),
+          overflow:Math.max(document.documentElement.scrollWidth,main.scrollWidth)-innerWidth,
+          clipped:Array.from(main.querySelectorAll('button,select,textarea,article,section')).filter(el=>el.getBoundingClientRect().right>innerWidth+2||el.getBoundingClientRect().left< -2).length
+        };
+      })()`,awaitPromise:true,returnByValue:true});
+      const stats=probe.result.value;
+      assert.ok(stats.rtl && stats[name] && stats.overflow<=2 && stats.clipped===0,
+        `Payment layout ${name} ${width}: ${JSON.stringify(stats)}`);
+      console.log("Payment layout passed",name,width);
+    }
     const { data } = await send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
     const png = Buffer.from(data, "base64");
     assert.equal(png.readUInt32BE(16), width, `${name}: screenshot viewport mismatch`);
@@ -95,6 +132,15 @@ async function capture(port, name, url, width) {
 
 try {
   const port = await waitForPort();
+  if(adminCapture){
+    const id=process.env.AKMA_VISUAL_PAYMENT_ID;
+    assert.match(id,/^\d+$/);
+    for(const width of [360,390,1440]){
+      await capture(port,"ledger",baseUrl+"/admin/payments?q=LATE-TEST",width);
+      await capture(port,"transaction",baseUrl+"/admin/payments/"+id,width);
+      await capture(port,"history",baseUrl+"/admin/payments/incidents?history=1",width);
+    }
+  } else {
   const pages = [
     ["home", "/"], ["retail-catalog", "/products?mode=retail"],
     ["wholesale-catalog", "/products?mode=wholesale"],
@@ -106,6 +152,7 @@ try {
         await capture(port, `${mode}-detail`, `${baseUrl}/products/foam-cleaner-retail?mode=${mode}`, width);
       }
     }
+  }
   }
 } finally {
   chrome.kill("SIGTERM");
