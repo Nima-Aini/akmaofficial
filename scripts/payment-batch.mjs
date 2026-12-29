@@ -3,7 +3,7 @@ import { verifyIntentPayment } from '../src/lib/paid-checkout.ts';
 const due = `SELECT a.id,a.checkout_intent_id,a.provider,a.track_id,a.status,i.expires_at<=now() AS expired
   FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
   LEFT JOIN payment_rechecks r ON r.attempt_id=a.id
-  WHERE ($2::integer IS NULL OR a.id=$2) AND a.order_id IS NULL AND a.provider IN ('zibal','zarinpal') AND trim(a.track_id)<>''
+  WHERE i.recovery_v1 IS TRUE AND ($2::integer IS NULL OR a.id=$2) AND a.order_id IS NULL AND a.provider IN ('zibal','zarinpal') AND trim(a.track_id)<>''
     AND i.status IN ('pending','expired','paid')
     AND (a.status='pending' OR (a.status='needs_reconciliation'
       AND (a.raw_gateway_response->>'reason'='finalization_failed'
@@ -41,7 +41,9 @@ export async function runPaymentBatch(client,{apply=false,verify,attemptId=null}
     const claim=await client.query(`WITH ticket AS (
       INSERT INTO payment_rechecks(attempt_id,tries,next_check)
       SELECT id,1,now()+interval '2 minutes' FROM payment_attempts
-      WHERE id=$1 AND order_id IS NULL AND status IN ('pending','needs_reconciliation')
+      WHERE id=$1 AND EXISTS (SELECT 1 FROM checkout_intents i
+        WHERE i.id=payment_attempts.checkout_intent_id AND i.recovery_v1 IS TRUE)
+        AND order_id IS NULL AND status IN ('pending','needs_reconciliation')
       ON CONFLICT(attempt_id) DO UPDATE SET tries=payment_rechecks.tries+1,
         checked_at=now(),outcome='claimed',next_check=now()+interval '2 minutes'
       WHERE payment_rechecks.next_check<=now() RETURNING attempt_id,tries
@@ -67,7 +69,11 @@ export async function runPaymentBatch(client,{apply=false,verify,attemptId=null}
       WHERE attempt_id=$1 AND sequence=$2`,[a.id,n,outcome,delay]);
   }
   // One snapshot for both transitions. Never write financial rows here.
-  await client.query(`WITH current_issues AS MATERIALIZED (SELECT * FROM payment_current_issues),
+  await client.query(`WITH current_issues AS MATERIALIZED (
+      SELECT c.* FROM payment_current_issues c WHERE c.subject='worker' OR EXISTS (
+        SELECT 1 FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
+        WHERE i.recovery_v1 IS TRUE AND ((c.subject='attempt' AND a.id=c.subject_id)
+          OR (c.subject='order' AND a.order_id=c.subject_id)))),
     closed AS (
       UPDATE payment_incidents p SET resolved_at=now() WHERE resolved_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM current_issues c WHERE

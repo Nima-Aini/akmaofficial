@@ -1,17 +1,11 @@
-# Controlled rollout
+# New checkouts only
 
-Keep units uninstalled pending production preflight. Confirm deployed SHA, tested backup restore, provider contracts, merchant binding, available RAM and the production account, node, environment file and release symlink paths. Unit values are examples. Check tsx resolves in the production release. Apply additive migration first.
+Never backfill recovery_v1. Only the new checkout writer sets it. Unmarked intent sessions can return normally while pending and unexpired. No legacy order replay, refunds, historical canaries or manual repair.
 
-Run node --import tsx scripts/reconcile-payments.mjs without --apply for a read-only candidate count. Review ops/payment-audit.sql separately. The existing SMS dispatcher retains its previous intent loop until AKMA_INTENT_WORKER=dry-run or active is explicitly propagated to it. Do not pause it for an extended dry run. The separate legacy order switch is unchanged.
+Before merge (main auto-deploys), verify the running SHA, both merchant bindings, callback URLs and current gateway response contracts. Confirm free space and a fresh checksum-verified dump with isolated restore, and retain the prior build and environment. Run ops/payment-audit.sql read-only with ON_ERROR_STOP. Abort for any duplicate paid reference or intent groups, pending direct-order flows, unbounded locks or unavailable rollback. Rehearse migrations against the restored copy.
 
-After approval set AKMA_INTENT_WORKER=active and AKMA_PAYMENT_BATCH=1 for both services, drain old dispatcher invocations, run a single --apply batch, inspect payment_check_events, order and outbox uniqueness, provider response and payment_worker_health. Only then install both reviewed units under /etc/systemd/system, daemon-reload and enable --now akma-reconcile.timer. Check two cycles and repeat after reboot. Default batch 3, serial concurrency. Watch oldest pending rows and overdue checks, and monitor process memory before increasing.
+Drain legacy reconciliation processes before switching. Keep callbacks available on the current release and allow in-flight sessions to finish. Do not cut over if the deployment cannot preserve callbacks. Apply additive migrations first. Confirm the new column has no default and no historical enrollment. Never restart an unscoped dispatcher against production. The new dispatcher in default mode checks only enrolled intents.
 
-Rollback by disabling and stopping the timer, letting the active batch finish, restoring previous release and dispatcher environment. Retain all tables and evidence. Do not replay old charges. A claimed event without finished timestamp indicates interrupted work. Inspect actual order linkage before retry.
+Verify the production account, release and node paths, environment, tsx and RAM before using the example systemd units. Preview with node --import tsx scripts/reconcile-payments.mjs without --apply. Set AKMA_INTENT_WORKER=active and AKMA_PAYMENT_BATCH=1 for both services during coordinated handoff, drain dispatcher checks and start akma-reconcile.timer. Check two cycles of payment_worker_health, errors, payment_check_events and new order linkage. Never initiate a real charge for validation.
 
-## Historical canary
-
-Before migration run ops/payment-audit.sql with psql ON_ERROR_STOP enabled. Stop for any duplicate paid reference or intent groups. Do not edit historical rows to clear an index failure.
-
-After migration, keep the timer stopped. The CLI preview uses a read-only transaction and returns only internal attempt IDs, provider, status and expiry for the bounded batch. Keep these operational IDs private. Compare the chosen record with the administrator ledger and the provider account. Preview again with node --import tsx scripts/reconcile-payments.mjs --attempt-id=123 (replace 123 with the reviewed internal attempt ID). No candidate means stop. No selection falls back to another record when an ID is supplied.
-
-After approval, with AKMA_INTENT_WORKER=active, repeat the exact targeted command with --apply. This requests fresh verification even for a saved finalization failure. Confirm the linked order, the single notification and the event history. Nonzero exit means inspect before any retry. An already recovered, locked, ineligible or deferred record will not be substituted. Without an ID --apply processes the scheduled batch, so never use that form for a targeted recovery.
+For rollback stop the timer, drain checks and preserve the database and evidence. Keep callback service available. Restore the prior application build with its unscoped dispatcher disabled. Do not restore an old dump over live payments. Verify readiness and payment callbacks before resuming checkout.

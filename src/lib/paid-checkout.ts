@@ -58,6 +58,7 @@ export async function reserveCheckout(customerId:number,snapshot:CheckoutSnapsho
     const match=await tx.execute(sql`
       SELECT i.id FROM checkout_intents i
       WHERE i.customer_id=${customerId} AND i.order_id IS NULL
+        AND (i.recovery_v1 IS TRUE OR (i.status='pending' AND i.expires_at>now()))
         AND i.order_data=${JSON.stringify(snapshot)}::jsonb AND i.total_amount=${totalAmount}
         AND (EXISTS (SELECT 1 FROM payment_attempts a WHERE a.checkout_intent_id=i.id
           AND a.status IN ('pending','needs_reconciliation','paid','duplicate_paid'))
@@ -66,7 +67,7 @@ export async function reserveCheckout(customerId:number,snapshot:CheckoutSnapsho
       ORDER BY i.created_at DESC LIMIT 1`);
     if(match.rows.length) return {intentId:match.rows[0].id,existing:true};
     const intentId=crypto.randomUUID();
-    await tx.insert(checkoutIntents).values({id:intentId,customerId,orderData:snapshot,totalAmount,
+    await tx.insert(checkoutIntents).values({recoveryV1:true,id:intentId,customerId,orderData:snapshot,totalAmount,
       status:"pending",expiresAt:new Date(Date.now()+1800000),createdAt:new Date(),updatedAt:new Date()});
     return {intentId,existing:false};
   });
@@ -80,7 +81,7 @@ export async function startPaidCheckout(customerId: number, snapshot: CheckoutSn
   const id = crypto.randomUUID();
   const now = new Date();
   await database.insert(checkoutIntents).values({
-    id, customerId, orderData: snapshot, totalAmount, status: "pending",
+    recoveryV1: true, id, customerId, orderData: snapshot, totalAmount, status: "pending",
     expiresAt: new Date(now.getTime() + 30 * 60_000), createdAt: now, updatedAt: now,
   });
   return requestIntentPayment(id, customerId);
@@ -98,6 +99,7 @@ export async function requestIntentPayment(id: string, customerId: number) {
   const existing = (await database.select().from(paymentAttempts).where(and(eq(paymentAttempts.checkoutIntentId, id), eq(paymentAttempts.status, "pending"))).limit(1))[0];
   if (existing?.paymentLink) return { intentId: id, paymentLink: existing.paymentLink, totalAmount: intent.totalAmount };
 
+  if (!intent.recoveryV1) throw new Error("برای پرداخت جدید به سبد خرید بازگردید");
   const provider = getConfiguredPaymentProvider();
   const result = await createPayment({
     trackingCode: `INT-${id}`, totalAmount: intent.totalAmount,
@@ -148,6 +150,9 @@ export async function verifyIntentPayment(
   }
 
   const review = { success: false, needsReconciliation: true, error: "پرداخت نیازمند بررسی است؛ دوباره پرداخت نکنید" };
+  // Unmarked sessions can only complete an ordinary live callback, never a replay or repair.
+  if (!intent.recoveryV1 && (automatic || forceGatewayCheck || attempt.status !== "pending" ||
+      intent.status !== "pending" || intent.orderId || attempt.orderId || intent.expiresAt <= new Date())) return review;
   const saved = attempt.rawGatewayResponse;
   if (attempt.status === "duplicate_paid") return review;
   const lateOnPaid = saved?.reason === "late_payment" && intent.status === "paid" && !!intent.orderId;

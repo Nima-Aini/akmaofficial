@@ -178,6 +178,7 @@ export const paymentAttempts = pgTable(
 );
 
 export const checkoutIntents = pgTable("checkout_intents", {
+  recoveryV1: boolean("recovery_v1"),
   id: text("id").primaryKey(),
   customerId: integer("customer_id").notNull().references(() => customerUsers.id, { onDelete: "restrict" }),
   orderData: jsonb("order_data").$type<{

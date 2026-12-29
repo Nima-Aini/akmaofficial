@@ -866,7 +866,7 @@ try {
     assert.equal(untouched.updatedAt.getTime(), oldDate.getTime(), "historical attempt changed while reconciliation disabled");
     await runWorker("true");
     const claimed = (await db.select().from(paymentAttempts).where(eq(paymentAttempts.id, oldAttempt.id)))[0];
-    assert.ok(claimed.updatedAt.getTime() > oldDate.getTime(), "opt-in reconciliation did not claim pending attempt");
+    assert.equal(claimed.updatedAt.getTime(),oldDate.getTime(),"stale opt-in must not touch legacy orders");
   });
 
   await test("concurrent independent intents cannot reuse a verified reference",async()=>{
@@ -1001,6 +1001,37 @@ try {
         WHERE checkout_intent_id=$1 AND status='pending' RETURNING id,track_id`,[intentId]);
       return {...row,intentId,provider};
     };
+    await test("unmarked checkouts reject batch, manual recovery and stale callbacks but accept a live return",async()=>{
+      const a=await pendingFixture("zibal");
+      await pool.query("UPDATE checkout_intents SET recovery_v1=NULL WHERE id=$1",[a.intentId]);
+      const state=async()=> (await pool.query("SELECT * FROM payment_attempts WHERE id=$1",[a.id])).rows[0];
+      const before=await state();
+      let calls=0;
+      const verify=async()=>{ calls++; return {success:true,refNumber:"LIVE-RETURN",resultCode:100,rawAmountRials:1000000}; };
+      const client=await pool.connect();
+      try {
+        for(const apply of [false,true]){
+          const result=await runPaymentBatch(client,{apply,attemptId:a.id,verify});
+          assert.equal(apply?result.examined:result.candidatesInBatch,0);
+        }
+      } finally { client.release(true); }
+      const post=await fetch(baseUrl+"/api/admin/payments/action",{method:"POST",redirect:"manual",
+        headers:{Cookie:"akma_admin_session="+createSessionToken(admin.username),Origin:"https://akmaofficial.ir"},
+        body:new URLSearchParams({id:String(a.id),action:"recover"})});
+      assert.equal(post.status,409);
+      for(const flags of [[true,false],[false,true]]){
+        assert.ok((await verifyIntentPayment(a.intentId,a.track_id,a.provider,verify,...flags)).needsReconciliation);
+      }
+      assert.equal(calls,0);
+      assert.deepEqual(await state(),before);
+      assert.ok((await verifyIntentPayment(a.intentId,a.track_id,a.provider,verify)).success);
+      assert.equal(calls,1);
+      const stale=await pendingFixture("zarinpal");
+      await pool.query("UPDATE checkout_intents SET recovery_v1=NULL,expires_at=now()-interval '1 hour' WHERE id=$1",[stale.intentId]);
+      assert.ok((await verifyIntentPayment(stale.intentId,stale.track_id,stale.provider,verify)).needsReconciliation);
+      assert.equal(calls,1);
+      assert.equal((await pool.query("SELECT 1 FROM payment_rechecks WHERE attempt_id=ANY($1::int[])",[[a.id,stale.id]])).rowCount,0);
+    });
     for(const provider of ["zibal","zarinpal"]){
       await test(provider+" worker discovers payment without callback after provider switch",async()=>{
         const a=await pendingFixture(provider);

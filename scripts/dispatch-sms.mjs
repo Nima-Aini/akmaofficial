@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import pg from 'pg';
 import { sendMelliPattern } from '../src/lib/sms.ts';
-import { processOrderPaymentVerification } from '../src/lib/payment.ts';
 import { repairPaidSms, verifyIntentPayment } from '../src/lib/paid-checkout.ts';
 
 if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL required');
@@ -22,7 +21,7 @@ async function claim() {
 }
 try {
   const repairs = await pool.query(`WITH due AS (
-    SELECT id FROM payment_attempts WHERE status='paid' AND raw_gateway_response->>'smsPending'='true'
+    SELECT id FROM payment_attempts WHERE EXISTS (SELECT 1 FROM checkout_intents i WHERE i.id=payment_attempts.checkout_intent_id AND i.recovery_v1 IS TRUE) AND status='paid' AND raw_gateway_response->>'smsPending'='true'
     ORDER BY updated_at,id FOR UPDATE SKIP LOCKED LIMIT 10
   ) UPDATE payment_attempts a SET updated_at=now() FROM due WHERE a.id=due.id RETURNING a.id`);
   for (const row of repairs.rows) {
@@ -30,11 +29,11 @@ try {
     catch { console.error('[SMS] durable enqueue retry failed'); }
   }
   // New paid-only sessions must be reconciled even if the buyer closes the tab.
-  // Legacy unpaid orders retain their separate opt-in switch below.
+  // No legacy order reconciliation, even when old environment flags survive a restart.
   if (!process.env.AKMA_INTENT_WORKER || process.env.AKMA_INTENT_WORKER==="legacy") {
   const { rows: intentAttempts } = await pool.query(`WITH due AS (
     SELECT a.id FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
-    WHERE (a.status='pending' OR (a.status='needs_reconciliation' AND a.raw_gateway_response->>'reason'='finalization_failed'))
+    WHERE i.recovery_v1 IS TRUE AND (a.status='pending' OR (a.status='needs_reconciliation' AND a.raw_gateway_response->>'reason'='finalization_failed'))
       AND i.status='pending' AND a.order_id IS NULL AND a.created_at < now()-interval '2 minutes'
       AND a.updated_at < now()-interval '5 minutes'
     ORDER BY a.updated_at,a.id FOR UPDATE OF a SKIP LOCKED LIMIT 10
@@ -47,23 +46,6 @@ try {
       console.error('[PAYMENT] intent reconciliation failed');
     }
   }
-  }
-  if (process.env.AKMA_PAYMENT_RECONCILIATION_ENABLED === "true") {
-    // Reconcile pending bank attempts even if the buyer closed the browser before redirect.
-    // Each claim delays another inquiry by five minutes; reconciliation never sends SMS directly.
-    const { rows: pending } = await pool.query(`WITH due AS (
-      SELECT a.id FROM payment_attempts a JOIN orders o ON o.id=a.order_id
-      WHERE a.status='pending' AND o.payment_status<>'paid' AND a.created_at < now()-interval '2 minutes'
-        AND a.updated_at < now()-interval '5 minutes'
-      ORDER BY a.id FOR UPDATE OF a SKIP LOCKED LIMIT 10
-    ) UPDATE payment_attempts a SET updated_at=now() FROM due WHERE a.id=due.id
-    RETURNING a.order_id, a.track_id, a.provider`);
-    for (const attempt of pending) {
-      try {
-        const { rows: [order] } = await pool.query(`SELECT tracking_code FROM orders WHERE id=$1`, [attempt.order_id]);
-        if (order) await processOrderPaymentVerification(order.tracking_code, attempt.track_id, undefined, attempt.provider);
-      } catch (error) { console.error('[SMS] payment reconciliation failed', { orderId: attempt.order_id, error: error instanceof Error ? error.message : 'unknown' }); }
-    }
   }
   // A crash during the provider call is ambiguous: never automatically resend.
   await pool.query(`UPDATE sms_notifications SET status='failed', last_error='uncertain_processing_interruption' WHERE status='processing' AND last_attempt_at < now() - interval '2 minutes'`);

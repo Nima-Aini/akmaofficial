@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { processOrderPaymentVerification } from "@/lib/payment";
+import { getOrderByTrackingCode } from "@/lib/store";
 import type { PaymentProvider } from "@/lib/payment";
 import { paymentResultUrl } from "@/lib/payment-result-url";
 import { verifyIntentPayment } from "@/lib/paid-checkout";
@@ -29,9 +29,14 @@ export async function GET(req: NextRequest) {
     status:"review",intent,trackingCode:isIntent?"":orderId
   }));
   try {
-    const result=isIntent
-      ? await verifyIntentPayment(intent,trackId,provider)
-      : await processOrderPaymentVerification(orderId,trackId,undefined,provider);
+    // The deployed storefront already uses INT- sessions. Never recreate legacy attempts.
+    if(!isIntent) {
+      if(await getOrderByTrackingCode(orderId)) return review();
+      return redirect(paymentResultUrl("/checkout/result",{
+        trackingCode:orderId,status:"failed",error:"verification_not_confirmed"
+      }));
+    }
+    const result=await verifyIntentPayment(intent,trackId,provider);
     if(result.success){
       if("duplicatePaid" in result && result.duplicatePaid) return review();
       const code=isIntent?("trackingCode" in result?result.trackingCode:""):orderId;

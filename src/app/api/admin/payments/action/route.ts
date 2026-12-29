@@ -22,9 +22,12 @@ export async function POST(req:Request) {
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(17105,hashtext($1))",[actor]);
-    const {rows:[row]}=await client.query(`SELECT checkout_intent_id,track_id,provider,status,order_id,
+    const {rows:[row]}=await client.query(`SELECT EXISTS (
+      SELECT 1 FROM checkout_intents i WHERE i.id=payment_attempts.checkout_intent_id AND i.recovery_v1 IS TRUE
+    ) AS enrolled,checkout_intent_id,track_id,provider,status,order_id,
       raw_gateway_response->>'reason' reason FROM payment_attempts WHERE id=$1 FOR UPDATE`,[id]);
     if(!row) return reject(404);
+    if(!row.enrolled) return reject(409);
     attempt=row;
     if(action==="recover" && (!row.checkout_intent_id || row.order_id || !row.track_id.trim() ||
       !["zibal","zarinpal"].includes(row.provider) || !(row.status==="pending" ||
