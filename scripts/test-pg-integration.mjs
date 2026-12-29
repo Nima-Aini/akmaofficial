@@ -856,6 +856,23 @@ try {
     assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id='CI-OLD-REF'")).rowCount,1);
   });
 
+  if(process.env.GITHUB_ACTIONS==="true" || process.env.AKMA_PAYMENT_BROWSER_TEST==="1"){
+    await test("authenticated payment screens in Chrome at 360, 390 and 1440 pixels",async()=>{
+      const {rows:[row]}=await pool.query("SELECT id FROM payment_attempts WHERE verified_ref='LATE-TEST'");
+      await new Promise((resolve,reject)=>{
+        const child=spawn(process.execPath,["scripts/capture-visual-qa.mjs","--payment-review"],{
+          stdio:["pipe","inherit","inherit"],
+          env:{PATH:process.env.PATH,HOME:process.env.HOME,CHROME_PATH:process.env.CHROME_PATH,
+            AKMA_INTEGRATION_TEST:"1",AKMA_TEST_TRANSPORT:"mock",AKMA_VISUAL_BASE_URL:baseUrl,
+            AKMA_VISUAL_PAYMENT_ID:String(row.id)}
+        });
+        child.once("error",reject);
+        child.once("close",code=>code===0?resolve():reject(new Error("Payment browser test exit "+code)));
+        child.stdin.end(createSessionToken(admin.username));
+      });
+    });
+  }
+
   await test("application writes prove no memory fallback", async () => {
     assert.ok((await db.select().from(orders)).length); assert.ok((await db.select().from(paymentAttempts)).length);
     assert.ok((await db.select().from(customerUsers)).length); assert.ok((await db.select().from(settings)).length); assert.ok((await db.select().from(products)).length);

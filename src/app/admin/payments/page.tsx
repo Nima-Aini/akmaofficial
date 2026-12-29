@@ -5,6 +5,7 @@ import { notFound } from "next/navigation";
 
 export const dynamic = "force-dynamic";
 const num = (n:string|number)=>BigInt(n).toLocaleString("fa-IR");
+const outcomes:Record<string,string>={resolved:"ثبت سفارش تأیید شد",review:"در انتظار بررسی",rejected:"تأیید نشد",error:"خطای پردازش",claimed:"بررسی آغاز شد",gateway_unavailable:"خطای ارتباط با درگاه"};
 const date = (v:string)=>v ? new Date(v).toLocaleString("fa-IR",{timeZone:"Asia/Tehran"}) : "نامشخص";
 export default async function Payments({searchParams}:{searchParams:Promise<Record<string,string|string[]|undefined>>}) {
   const q = new URLSearchParams();
@@ -16,7 +17,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
     provider:{zibal:"زیبال",zarinpal:"زرین‌پال"}, mode:{retail:"تکی",wholesale:"عمده"},status:states,
     view:{refund:"ارجاع بررسی استرداد",missing:"تأییدشده بدون سفارش",linked:"سفارش منطبق",unlinked:"بدون سفارش",issue:"مغایرت‌ها"}
   };
-  return <main dir="rtl" className="mx-auto max-w-6xl space-y-5 p-4 text-sm">
+  return <main dir="rtl" className="mx-auto max-w-6xl space-y-5 p-4 text-sm wrap-anywhere">
     <Link href="/akma-secret-admin" className="underline">بازگشت به پنل مدیریت</Link>
     <h1 className="text-2xl font-bold">مدیریت پرداخت‌ها</h1>
     <Link className="underline" href="/admin/payments/incidents">هشدارهای مالی جاری و تاریخچه رفع مغایرت‌ها</Link>
@@ -25,7 +26,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
       {r.health && <> · آخرین اجرای موفق {date(r.health.succeeded)} · بررسی‌شده {num(r.health.examined)} · موفق {num(r.health.resolved)} · خطا {num(r.health.errors)}
         <br/>آخرین تلاش {date(r.health.attempted)} · زمان پردازش {num(r.health.elapsed_ms)} میلی‌ثانیه · خطای ارتباط با درگاه {num(r.health.gateway_errors)}
         <br/>تلاش‌های بلاتکلیف {num(r.health.backlog)} · قدیمی‌ترین مورد {date(r.health.oldest)} · اجراهای ناموفق متوالی {num(r.health.failures)}</>}</p>
-    <form className="flex flex-wrap gap-3 [&>*]:rounded-lg [&>*]:border [&>*]:p-2">
+    <form className="flex flex-wrap gap-3 [&>*]:max-w-full [&>*]:rounded-lg [&>*]:border [&>*]:p-2">
       <input type="search" name="q" maxLength={100} defaultValue={q.get("q")||""} placeholder="نام، موبایل، تراکنش، مرجع یا سفارش" className="min-w-0 grow"/>
       {Object.entries(fields).map(([k,options])=><select key={k} name={k} defaultValue={q.get(k)||""}>
         <option value="">{({provider:"همه درگاه‌ها",mode:"همه خریدها",status:"همه وضعیت‌ها",view:"همه سفارش‌ها"} as Record<string,string>)[k]}</option>
@@ -58,7 +59,7 @@ export default async function Payments({searchParams}:{searchParams:Promise<Reco
       <details><summary>مشاهده جزئیات تراکنش</summary>
       <p>شناسه <bdi>{a.track_id}</bdi> · مرجع <bdi>{a.verified_ref||"—"}</bdi></p>
       <p>ثبت {date(a.created_at)} · آخرین تغییر {date(a.updated_at)}</p>
-      <p>تلاش خودکار {num(a.tries||0)} · آخرین بررسی {date(a.checked_at)} · نتیجه {a.outcome||"—"}</p>
+      <p>تلاش خودکار {num(a.tries||0)} · آخرین بررسی {date(a.checked_at)} · نتیجه {outcomes[a.outcome]||"—"}</p>
       {a.recovered && a.linked && a.evidence && <p>سفارش بازیابی شده است.</p>}
       {a.reason && <p>کد بررسی <bdi>{a.reason}</bdi></p>}</details>
     <Link className="underline" href={"/admin/payments/"+a.id}>سبد اولیه، تاریخچه و اقدامات مدیریتی</Link>
