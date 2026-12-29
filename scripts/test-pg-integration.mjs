@@ -1006,6 +1006,8 @@ try {
       await pool.query("UPDATE checkout_intents SET recovery_v1=NULL WHERE id=$1",[a.intentId]);
       const state=async()=> (await pool.query("SELECT * FROM payment_attempts WHERE id=$1",[a.id])).rows[0];
       const before=await state();
+      const incident=await pool.query(`INSERT INTO payment_incidents(subject,subject_id,kind)
+        VALUES ('attempt',$1,'overdue') RETURNING id`,[a.id]);
       let calls=0;
       const verify=async()=>{ calls++; return {success:true,refNumber:"LIVE-RETURN",resultCode:100,rawAmountRials:1000000}; };
       const client=await pool.connect();
@@ -1015,6 +1017,8 @@ try {
           assert.equal(apply?result.examined:result.candidatesInBatch,0);
         }
       } finally { client.release(true); }
+      const preserved=await pool.query("SELECT resolved_at FROM payment_incidents WHERE id=$1",[incident.rows[0].id]);
+      assert.equal(preserved.rows[0].resolved_at,null,"excluded payment must not be silently resolved");
       const post=await fetch(baseUrl+"/api/admin/payments/action",{method:"POST",redirect:"manual",
         headers:{Cookie:"akma_admin_session="+createSessionToken(admin.username),Origin:"https://akmaofficial.ir"},
         body:new URLSearchParams({id:String(a.id),action:"recover"})});
