@@ -1,9 +1,9 @@
 import { verifyIntentPayment } from '../src/lib/paid-checkout.ts';
 
-const due = `SELECT a.id,a.checkout_intent_id,a.provider,a.track_id
+const due = `SELECT a.id,a.checkout_intent_id,a.provider,a.track_id,a.status,i.expires_at<=now() AS expired
   FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
   LEFT JOIN payment_rechecks r ON r.attempt_id=a.id
-  WHERE a.order_id IS NULL AND a.provider IN ('zibal','zarinpal') AND trim(a.track_id)<>''
+  WHERE ($2::integer IS NULL OR a.id=$2) AND a.order_id IS NULL AND a.provider IN ('zibal','zarinpal') AND trim(a.track_id)<>''
     AND i.status IN ('pending','expired','paid')
     AND (a.status='pending' OR (a.status='needs_reconciliation'
       AND a.raw_gateway_response->>'reason'='finalization_failed'))
@@ -13,21 +13,28 @@ const due = `SELECT a.id,a.checkout_intent_id,a.provider,a.track_id
   LIMIT $1`;
 
 // Caller owns a dedicated connection and must destroy it to release the session lock.
-export async function runPaymentBatch(client,{apply=false,verify}={}) {
+export async function runPaymentBatch(client,{apply=false,verify,attemptId=null}={}) {
+  if(attemptId!==null && (!Number.isSafeInteger(attemptId)||attemptId<1||attemptId>2147483647))
+    throw new Error("Invalid payment attempt selector");
   if(verify && (process.env.AKMA_INTEGRATION_TEST!=="1" || process.env.AKMA_TEST_TRANSPORT!=="mock" ||
       process.env.NODE_ENV==="production")) throw new Error("Test transport disabled");
   const size = Math.min(10, Math.max(1,parseInt(process.env.AKMA_PAYMENT_BATCH,10)||3));
   if (process.env.AKMA_INTENT_WORKER !== 'active' || !apply) {
-    const {rowCount} = await client.query(due,[size]);
-    return {dryRun:true,candidatesInBatch:rowCount};
+    await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    try {
+      await client.query("SET LOCAL statement_timeout='10s'");
+      const {rows}=await client.query(due,[size,attemptId]);
+      const candidates=rows.map(({id,provider,status,expired})=>({id,provider,status,expired}));
+      return {dryRun:true,candidatesInBatch:candidates.length,candidates};
+    } finally { await client.query("ROLLBACK"); }
   }
   const lock=await client.query('SELECT pg_try_advisory_lock(17104,1822) AS acquired');
   if (!lock.rows[0].acquired) return {busy:true};
   const start=Date.now();
-  await client.query(`INSERT INTO payment_worker_health(singleton,failures) VALUES(true,1)
+  if(attemptId===null) await client.query(`INSERT INTO payment_worker_health(singleton,failures) VALUES(true,1)
     ON CONFLICT(singleton) DO UPDATE SET attempted=now(), failures=payment_worker_health.failures+1`);
   let examined=0,resolved=0,errors=0;
-  const {rows}=await client.query(due,[size]);
+  const {rows}=await client.query(due,[size,attemptId]);
   for(const a of rows) {
     if(Date.now()-start>40000) break;
     const claim=await client.query(`WITH ticket AS (
@@ -44,7 +51,7 @@ export async function runPaymentBatch(client,{apply=false,verify}={}) {
     examined++;
     let outcome='error';
     try {
-      const result=await verifyIntentPayment(a.checkout_intent_id,a.track_id,a.provider,verify,false,true);
+      const result=await verifyIntentPayment(a.checkout_intent_id,a.track_id,a.provider,verify,attemptId!==null,true);
       if(result.gatewayUnavailable){
         errors++;
         outcome="gateway_unavailable";
@@ -58,7 +65,7 @@ export async function runPaymentBatch(client,{apply=false,verify}={}) {
     ) UPDATE payment_check_events SET finished=now(),outcome=$3
       WHERE attempt_id=$1 AND sequence=$2`,[a.id,n,outcome,delay]);
   }
-  await client.query(`UPDATE payment_worker_health SET examined=$1,resolved=$2,errors=$3,
+  if(attemptId===null) await client.query(`UPDATE payment_worker_health SET examined=$1,resolved=$2,errors=$3,
     elapsed_ms=$4,failures=CASE WHEN $3=0 THEN 0 ELSE failures END,
     succeeded=CASE WHEN $3=0 THEN now() ELSE succeeded END WHERE singleton`,
     [examined,resolved,errors,Date.now()-start]);

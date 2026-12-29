@@ -249,7 +249,7 @@ export async function verifyIntentPayment(
         smsPending: true,
         resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials,
         paidAt: verified.paidAt?.toISOString(),
-        finalizedBy: forceGatewayCheck ? "admin" : automatic ? "worker" : resume ? "resumed" : "callback",
+        finalizedBy: automatic && forceGatewayCheck ? "historical" : forceGatewayCheck ? "admin" : automatic ? "worker" : resume ? "resumed" : "callback",
       };
       await tx.update(paymentAttempts).set({ status: "paid", orderId: order.id, verifiedRef: verified.refNumber, rawGatewayResponse: settlement, updatedAt: now }).where(eq(paymentAttempts.id, payment.id));
       await tx.update(checkoutIntents).set({ status: "paid", orderId: order.id, updatedAt: now }).where(eq(checkoutIntents.id, id));

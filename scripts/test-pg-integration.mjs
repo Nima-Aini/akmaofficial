@@ -1023,6 +1023,33 @@ try {
       assert.equal((await pool.query("SELECT id FROM sms_notifications WHERE order_id=$1 AND kind='payment_success'",[rows[0].id])).rowCount,1);
       assert.equal((await pool.query("SELECT sequence FROM payment_check_events WHERE attempt_id=$1 AND outcome='resolved'",[a.id])).rows[0].sequence,2);
     });
+    await test("targeted preview and recovery never substitute another pending attempt",async()=>{
+      const other=await pendingFixture("zibal");
+      const chosen=await pendingFixture("zarinpal");
+      const calls=[];
+      const run=async(apply,attemptId=chosen.id)=>{
+        const client=await pool.connect();
+        try {
+          return await runPaymentBatch(client,{apply,attemptId,verify:async track=>{
+            calls.push(track);
+            return {success:true,resultCode:100,refNumber:"TARGETED-CI",rawAmountRials:1000000};
+          }});
+        } finally {client.release(true);}
+      };
+      const preview=await run(false);
+      assert.deepEqual(preview.candidates,[{id:chosen.id,provider:"zarinpal",status:"pending",expired:false}]);
+      assert.equal(calls.length,0);
+      assert.equal((await pool.query("SELECT 1 FROM payment_rechecks WHERE attempt_id=$1",[chosen.id])).rowCount,0);
+      await assert.rejects(run(true,0));
+      assert.equal((await run(true)).resolved,1);
+      assert.equal((await run(true)).examined,0);
+      assert.deepEqual(calls,[chosen.track_id]);
+      assert.equal((await pool.query("SELECT status FROM payment_attempts WHERE id=$1",[other.id])).rows[0].status,"pending");
+      const results=await pool.query(await readFile("ops/payment-audit.sql","utf8"));
+      assert.equal(results.at(-1).command,"ROLLBACK");
+      assert.equal(results.at(-2).rows[0].duplicate_paid_intent_groups,"0");
+      assert.equal(results.at(-3).rows[0].duplicate_paid_reference_groups,"0");
+    });
   } finally {
     for(const key of ["AKMA_INTENT_WORKER","AKMA_PAYMENT_BATCH","PAYMENT_PROVIDER"]){
       if(oldSettings[key]===undefined) delete process.env[key]; else process.env[key]=oldSettings[key];

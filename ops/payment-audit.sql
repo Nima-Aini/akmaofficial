@@ -38,4 +38,15 @@ FROM orders o WHERE payment_status='paid' AND NOT EXISTS (
   AND a.raw_gateway_response->>'rawAmountRials'=a.amount_rials::text
 ) GROUP BY order_type;
 SELECT status, count(*) FROM sms_notifications WHERE kind='payment_success' GROUP BY status;
+-- Both groups must be empty before applying the paid reference and intent indexes.
+SELECT count(*) AS duplicate_paid_reference_groups FROM (
+  SELECT provider,btrim(verified_ref) FROM payment_attempts
+  WHERE status='paid' AND btrim(verified_ref)<>''
+  GROUP BY provider,btrim(verified_ref) HAVING count(*)>1
+) clashes;
+SELECT count(*) AS duplicate_paid_intent_groups FROM (
+  SELECT checkout_intent_id FROM payment_attempts
+  WHERE status='paid' AND checkout_intent_id IS NOT NULL
+  GROUP BY checkout_intent_id HAVING count(*)>1
+) clashes;
 ROLLBACK;

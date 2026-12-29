@@ -19,7 +19,7 @@ export async function paymentReport(q: URLSearchParams) {
     WITH ledger AS (
       SELECT a.*,
         EXISTS(SELECT 1 FROM payment_attempts src WHERE src.id=a.id AND
-          src.raw_gateway_response->>'finalizedBy' IN ('worker','admin','resumed')) recovered,
+          src.raw_gateway_response->>'finalizedBy' IN ('worker','admin','resumed','historical')) recovered,
         EXISTS(SELECT 1 FROM payment_admin_events e WHERE e.attempt_id=a.id AND e.action='refund_review') referred
       FROM payment_review_ledger a
       WHERE ($2='' OR a.provider=$2) AND ($4='' OR a.status=$4)
