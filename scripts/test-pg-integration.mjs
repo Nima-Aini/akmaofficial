@@ -939,6 +939,74 @@ try {
     assert.equal((await pool.query("SELECT 1 FROM payment_current_issues WHERE subject='attempt' AND subject_id=$1",[a.id])).rowCount,1);
   });
 
+  const {runPaymentBatch}=await import("./payment-batch.mjs");
+  const isolatedBatch=async verify=>{
+    const client=await pool.connect();
+    try {return await runPaymentBatch(client,{apply:true,verify});}
+    finally {client.release(true);}
+  };
+  const oldSettings={...process.env};
+  try {
+    process.env.AKMA_INTENT_WORKER="active";
+    process.env.AKMA_PAYMENT_BATCH="1";
+    const pendingFixture=async provider=>{
+    const snapshot = { orderType: "retail", customerName: customerA.name, customerPhone: customerA.phone,
+      customerAddress: "تهران خیابان آزادی پلاک ۱۰۰", customerProvince: "تهران", customerCity: "تهران",
+      postalCode: "1234567890", notes: "", items: [{ productId: product.id, productName: product.name,
+        productImage: "/images/redesign/cat-foam.jpg", price: 100000, quantity: 1, mode: "retail" }] };
+
+      process.env.PAYMENT_PROVIDER=provider;
+      const {intentId}=await startPaidCheckout(customerA.id,snapshot,100000);
+      process.env.PAYMENT_PROVIDER=provider==="zibal"?"zarinpal":"zibal";
+      const {rows:[row]}=await pool.query(`UPDATE payment_attempts SET created_at='2020-01-01'
+        WHERE checkout_intent_id=$1 AND status='pending' RETURNING id,track_id`,[intentId]);
+      return {...row,intentId,provider};
+    };
+    for(const provider of ["zibal","zarinpal"]){
+      await test(provider+" worker discovers payment without callback after provider switch",async()=>{
+        const a=await pendingFixture(provider);
+        const calls=[];
+        const result=await isolatedBatch(async(track,amount,stored)=>{
+          calls.push([track,amount,stored]);
+          return {success:true,resultCode:100,refNumber:"NO-CALLBACK-"+provider,rawAmountRials:1000000};
+        });
+        assert.deepEqual(calls,[[a.track_id,100000,provider]]);
+        assert.deepEqual(result,{examined:1,resolved:1,errors:0});
+        const {rows}=await pool.query(`SELECT o.total_amount,a.raw_gateway_response->>'finalizedBy' AS source
+          FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
+          JOIN orders o ON a.order_id=o.id AND i.order_id=o.id
+          WHERE a.id=$1 AND a.status='paid' AND o.payment_status='paid' AND o.payment_ref_id=$2`,
+          [a.id,"NO-CALLBACK-"+provider]);
+        assert.equal(rows.length,1);
+        assert.equal(Number(rows[0].total_amount),100000);
+        assert.equal(rows[0].source,"worker");
+      });
+    }
+    await test("worker resumes expired claim while administrator and callback race to settle",async()=>{
+      const a=await pendingFixture("zibal");
+      await pool.query(`INSERT INTO payment_rechecks(attempt_id,tries,next_check) VALUES($1,1,'2019-01-01')`,[a.id]);
+      await pool.query("INSERT INTO payment_check_events(attempt_id,sequence) VALUES($1,1)",[a.id]);
+      const evidence=async()=>({success:true,resultCode:201,refNumber:"RESTART-RACE",rawAmountRials:1000000});
+      let busy,others;
+      const result=await isolatedBatch(async()=>{
+        busy=await isolatedBatch(evidence);
+        others=await Promise.all([false,true].map(admin=>verifyIntentPayment(a.intentId,a.track_id,a.provider,evidence,admin)));
+        return evidence();
+      });
+      assert.deepEqual(busy,{busy:true});
+      assert.ok(others.every(x=>x.success));
+      assert.equal(result.resolved,1);
+      const {rows}=await pool.query("SELECT id FROM orders WHERE payment_ref_id='RESTART-RACE'");
+      assert.equal(rows.length,1);
+      assert.equal((await pool.query("SELECT id FROM sms_notifications WHERE order_id=$1 AND kind='payment_success'",[rows[0].id])).rowCount,1);
+      assert.equal((await pool.query("SELECT sequence FROM payment_check_events WHERE attempt_id=$1 AND outcome='resolved'",[a.id])).rows[0].sequence,2);
+    });
+  } finally {
+    for(const key of ["AKMA_INTENT_WORKER","AKMA_PAYMENT_BATCH","PAYMENT_PROVIDER"]){
+      if(oldSettings[key]===undefined) delete process.env[key]; else process.env[key]=oldSettings[key];
+    }
+  }
+
   await test("application writes prove no memory fallback", async () => {
     assert.ok((await db.select().from(orders)).length); assert.ok((await db.select().from(paymentAttempts)).length);
     assert.ok((await db.select().from(customerUsers)).length); assert.ok((await db.select().from(settings)).length); assert.ok((await db.select().from(products)).length);
