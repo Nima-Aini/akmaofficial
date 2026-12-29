@@ -141,7 +141,10 @@ export async function verifyIntentPayment(
   }
   if (attempt.status === "paid" && attempt.orderId) {
     const prior = (await database.select().from(orders).where(eq(orders.id, attempt.orderId)).limit(1))[0];
-    if (prior?.paymentStatus === "paid") return { success: true, trackingCode: prior.trackingCode, refNumber: prior.paymentRefId };
+    if (prior?.paymentStatus === "paid" && prior.customerId===intent.customerId &&
+        intent.orderId===prior.id && prior.paymentTrackId===trackId && prior.paymentRefId===attempt.verifiedRef &&
+        (await database.execute(sql`SELECT 1 FROM payment_review_ledger WHERE id=${attempt.id} AND linked AND evidence`)).rows.length) return { success: true, trackingCode: prior.trackingCode, refNumber: prior.paymentRefId };
+    return {success:false,needsReconciliation:true,error:"ارتباط پرداخت با سفارش نیازمند بررسی است"};
   }
 
   const review = { success: false, needsReconciliation: true, error: "پرداخت نیازمند بررسی است؛ دوباره پرداخت نکنید" };
@@ -213,6 +216,8 @@ export async function verifyIntentPayment(
           await tx.update(paymentAttempts).set({ status: "duplicate_paid", verifiedRef: verified.refNumber, updatedAt: new Date() }).where(eq(paymentAttempts.id, payment.id));
           return { success: false, needsReconciliation: true, error: "پرداخت دوم برای این خرید ثبت شده و نیازمند بررسی و استرداد است" };
         }
+        if(!previous || payment.orderId!==fresh.orderId || previous.customerId!==fresh.customerId ||
+           !(await tx.execute(sql`SELECT 1 FROM payment_review_ledger WHERE id=${payment.id} AND linked AND evidence`)).rows.length) return review;
         return { success: true, trackingCode: previous.trackingCode, refNumber: previous.paymentRefId };
       }
       if (!["pending", "expired"].includes(fresh.status) || fresh.orderId || payment.orderId || payment.status === "paid" || payment.provider !== provider || payment.trackId !== trackId || fresh.customerId !== intent.customerId) return review;

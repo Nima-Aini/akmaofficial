@@ -240,6 +240,15 @@ try {
       return (await response.text()).includes("سفارش شما با موفقیت ثبت و پرداخت شد");
     };
     assert.ok(await receipt(customerA));
+    const [originalEvidence]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,attempt.id));
+    await db.update(paymentAttempts).set({rawGatewayResponse:{}}).where(eq(paymentAttempts.id,attempt.id));
+    try {
+      assert.ok(!await receipt(customerA));
+      const replay=await verifyIntentPayment(intent.id,attempt.trackId,"zarinpal",()=>{throw new Error("no bank call");});
+      assert.ok(replay.needsReconciliation && !replay.success);
+    } finally {
+      await db.update(paymentAttempts).set({rawGatewayResponse:originalEvidence.rawGatewayResponse}).where(eq(paymentAttempts.id,attempt.id));
+    }
     assert.ok(!await receipt(null));
     assert.ok(!await receipt(customerA, "wrong-id"));
     await db.update(orders).set({ customerPhone: customerB.phone }).where(eq(orders.trackingCode, code));
@@ -622,9 +631,22 @@ try {
     assert.equal(destination.origin, "https://akmaofficial.ir");
     assert.equal(destination.pathname, "/checkout/result");
     assert.equal(destination.searchParams.get("trackingCode"), "AKM-CANCELED");
-    assert.equal(destination.searchParams.get("status"), "canceled");
+    assert.equal(destination.searchParams.get("status"), "review");
     assert.equal((await db.select().from(paymentAttempts).where(eq(paymentAttempts.trackId, "TRACK-CANCELED")))[0].status, "pending");
     assert.equal((await db.select().from(orders).where(eq(orders.id, order.id)))[0].paymentStatus, "pending");
+  });
+
+  await test("forged cancellation and ambiguous callback identifiers cannot authorise a retry",async()=>{
+    for(const query of ["status=canceled","status=failed&provider=zibal&trackId=TRACK-CANCELED&trackingCode=AKM-CANCELED"]){
+      const page=await fetch(baseUrl+"/checkout/result?"+query,{headers:{Cookie:"akma_customer_session="+createCustomerToken(customerA.phone)}});
+      assert.match(await page.text(),/مجدداً پرداخت نکنید/);
+    }
+    for(const query of ["trackId=one&Authority=two","trackId=one&trackId=two","trackId=one&orderId=other"]){
+      const res=await fetch(baseUrl+"/api/payment/verify?orderId=AKM-CANCELED&"+query,{method:"POST",redirect:"manual"});
+      assert.equal(res.status,303);
+      assert.equal(new URL(res.headers.get("location")).pathname,"/checkout");
+      assert.equal(res.headers.get("cache-control"),"no-store");
+    }
   });
 
   await test("unknown Zarinpal callback fails closed", async () => {

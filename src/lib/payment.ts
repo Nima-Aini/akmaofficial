@@ -757,13 +757,13 @@ export async function processOrderPaymentVerification(
   if (!verifyRes.success) {
     // Transport errors and ambiguous provider codes remain pending for later verification.
     if (!verifyRes.confirmedFailure) {
-      return { success: false, error: verifyRes.error || "خطا در استعلام وضعیت پرداخت" };
+      return { success: false, needsReconciliation:true, error: verifyRes.error || "خطا در استعلام وضعیت پرداخت" };
     }
     if (db || process.env.DATABASE_URL) {
       await db!.transaction(async (tx: any) => {
         const freshOrder = (await tx.select().from(orders).where(eq(orders.id, order.id)).for("update").limit(1))[0];
         const freshAttempt = (await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt!.id)).for("update").limit(1))[0];
-        if (!freshOrder || !freshAttempt || freshOrder.paymentStatus === "paid" || freshAttempt.status === "paid" || freshAttempt.status === "duplicate_paid") return;
+        if (!freshOrder || !freshAttempt || freshOrder.paymentStatus === "paid" || freshAttempt.status !== "pending") return;
         await tx.update(paymentAttempts).set({ status: "failed", rawGatewayResponse: safeGatewayMetadata(verifyRes), updatedAt: new Date() }).where(eq(paymentAttempts.id, freshAttempt.id));
         await enqueueOrderSms(tx, "payment_failed", freshOrder, `payment-failed:${freshAttempt.id}`, freshAttempt.id);
       });
