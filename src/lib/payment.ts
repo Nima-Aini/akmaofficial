@@ -842,11 +842,18 @@ export async function processOrderPaymentVerification(
 
         // Handle Already Paid / Duplicate Charges
         if (freshOrder.paymentStatus === "paid") {
-          if (
-            freshAttempt.verifiedRef === verifiedRefNumber ||
-            freshOrder.paymentRefId === verifiedRefNumber ||
-            freshOrder.paymentTrackId === cleanTrackId
-          ) {
+          if (freshAttempt.orderId!==freshOrder.id || freshAttempt.trackId!==cleanTrackId ||
+              freshAttempt.provider!==attempt!.provider || freshOrder.totalAmount!==order.totalAmount ||
+              freshAttempt.amount!==freshOrder.totalAmount || freshAttempt.amountRials!==verifyRes.rawAmountRials ||
+              freshAttempt.status==="needs_reconciliation") {
+            return {success:false,needsReconciliation:true,error:"تراکنش نیازمند بررسی است"};
+          }
+          if (freshAttempt.status === "duplicate_paid" && freshAttempt.verifiedRef === verifiedRefNumber) {
+            return {success:true,alreadyPaid:true,duplicatePaid:true,refNumber:verifiedRefNumber,
+              amount:freshOrder.totalAmount,paidAt:freshAttempt.updatedAt};
+          }
+          if (freshAttempt.status === "paid" && freshAttempt.verifiedRef === verifiedRefNumber &&
+              freshOrder.paymentRefId === verifiedRefNumber && freshOrder.paymentTrackId === cleanTrackId) {
             return {
               success: true,
               alreadyPaid: true,
@@ -854,6 +861,16 @@ export async function processOrderPaymentVerification(
               amount: freshOrder.totalAmount,
               paidAt: freshOrder.paidAt || freshOrder.updatedAt,
             };
+          }
+
+          if (freshAttempt.status === "paid" || freshAttempt.status === "duplicate_paid" || freshAttempt.verifiedRef) {
+            return {success:false,needsReconciliation:true,error:"سوابق پرداخت نیازمند بررسی است"};
+          }
+          if (freshOrder.paymentTrackId === cleanTrackId || await referenceInUse(tx,freshAttempt.provider,verifiedRefNumber,freshAttempt.id)) {
+            await tx.update(paymentAttempts).set({status:"needs_reconciliation",updatedAt:new Date(),
+              rawGatewayResponse:{...safeGatewayMetadata(verifyRes),reason:"reference_conflict"}
+            }).where(eq(paymentAttempts.id,freshAttempt.id));
+            return {success:false,needsReconciliation:true,error:"شماره مرجع قبلاً استفاده شده است"};
           }
 
           // DUPLICATE CHARGE ESCALATION

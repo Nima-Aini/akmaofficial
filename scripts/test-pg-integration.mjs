@@ -709,6 +709,23 @@ try {
     assert.ok(["REF-1", "REF-2"].includes(current.paymentRefId)); assert.ok(current.adminNotes.includes("پرداخت دوتایی"));
   });
 
+  await test("legacy reference replay on another track cannot confirm a second charge", async()=>{
+    const [order]=await db.insert(orders).values(orderValues(customerA,"AKM-REF-REPLAY")).returning();
+    const verify=async()=>({success:true,resultCode:100,refNumber:"LEGACY-SHARED",rawAmountRials:1000000,paidAt:new Date()});
+    const [primary,other]=await db.insert(paymentAttempts).values(["pending","superseded"].map(status=>({
+      orderId:order.id,trackId:"REPLAY-"+status,amount:100000,amountRials:1000000,status
+    }))).returning();
+    const check=a=>processOrderPaymentVerification(order.trackingCode,a.trackId,verify);
+    assert.ok((await check(primary)).success);
+    assert.ok((await check(primary)).alreadyPaid);
+    const replay=await check(other);
+    assert.equal(replay.success,false);
+    assert.ok(replay.needsReconciliation);
+    const [saved]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,other.id));
+    assert.equal(saved.status,"needs_reconciliation");
+    assert.equal(saved.rawGatewayResponse.reason,"reference_conflict");
+  });
+
   await test("application OTP concurrency uses PostgreSQL rate limit", async () => {
     const phone = "09129999999";
     await db.insert(customerOtps).values({ phone, otpHash: "seed", expiresAt: new Date(Date.now() + 120000), lastRequestedAt: new Date(Date.now() - 61000), hourlyRequestCount: 4, hourWindowStart: new Date() });
