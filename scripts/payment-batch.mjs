@@ -6,7 +6,8 @@ const due = `SELECT a.id,a.checkout_intent_id,a.provider,a.track_id,a.status,i.e
   WHERE ($2::integer IS NULL OR a.id=$2) AND a.order_id IS NULL AND a.provider IN ('zibal','zarinpal') AND trim(a.track_id)<>''
     AND i.status IN ('pending','expired','paid')
     AND (a.status='pending' OR (a.status='needs_reconciliation'
-      AND a.raw_gateway_response->>'reason'='finalization_failed'))
+      AND (a.raw_gateway_response->>'reason'='finalization_failed'
+        OR (a.raw_gateway_response->>'reason'='late_payment' AND i.status='paid' AND i.order_id IS NOT NULL))))
     AND a.created_at < now()-interval '2 minutes'
     AND (r.next_check IS NULL OR r.next_check<=now())
   ORDER BY (a.status='needs_reconciliation') DESC,coalesce(r.next_check,a.created_at),a.id

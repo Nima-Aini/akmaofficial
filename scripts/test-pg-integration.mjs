@@ -1023,6 +1023,24 @@ try {
       assert.equal((await pool.query("SELECT id FROM sms_notifications WHERE order_id=$1 AND kind='payment_success'",[rows[0].id])).rowCount,1);
       assert.equal((await pool.query("SELECT sequence FROM payment_check_events WHERE attempt_id=$1 AND outcome='resolved'",[a.id])).rows[0].sequence,2);
     });
+    for (const same of [true,false]) await test("late payment on paid checkout, same reference="+same,async()=>{
+      const a=await pendingFixture("zibal");
+      const ref="LATE-FIRST-"+a.id;
+      const verify=async()=>({success:true,resultCode:100,refNumber:ref,rawAmountRials:1000000});
+      assert.ok((await verifyIntentPayment(a.intentId,a.track_id,a.provider,verify)).success);
+      const [second]=await db.insert(paymentAttempts).values({checkoutIntentId:a.intentId,provider:"zibal",
+        trackId:"LATE-SECOND-"+a.id,amount:100000,amountRials:1000000,status:"failed"}).returning();
+      const check=fn=>verifyIntentPayment(a.intentId,second.trackId,a.provider,fn);
+      assert.ok((await check(async()=>({...await verify(),refNumber:same?ref:ref+"-2"}))).needsReconciliation);
+      let calls=0;
+      await check(async()=>{calls++;return verify()});
+      assert.equal(calls,0);
+      const [row]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,second.id));
+      assert.equal(row.status,same?"needs_reconciliation":"duplicate_paid");
+      if(same) assert.equal(row.rawGatewayResponse.reason,"reference_conflict");
+      assert.equal(row.orderId,null);
+      assert.equal((await pool.query("SELECT id FROM orders WHERE payment_ref_id IN ($1,$2)",[ref,ref+"-2"])).rowCount,1);
+    });
     await test("targeted preview and recovery never substitute another pending attempt",async()=>{
       const other=await pendingFixture("zibal");
       const chosen=await pendingFixture("zarinpal");

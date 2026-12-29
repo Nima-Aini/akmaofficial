@@ -149,8 +149,10 @@ export async function verifyIntentPayment(
 
   const review = { success: false, needsReconciliation: true, error: "پرداخت نیازمند بررسی است؛ دوباره پرداخت نکنید" };
   const saved = attempt.rawGatewayResponse;
-  if (attempt.status === "needs_reconciliation" && saved?.reason !== "finalization_failed") return review;
-  const resume = !forceGatewayCheck && attempt.status === "needs_reconciliation" && saved?.reason === "finalization_failed" &&
+  if (attempt.status === "duplicate_paid") return review;
+  const lateOnPaid = saved?.reason === "late_payment" && intent.status === "paid" && !!intent.orderId;
+  if (attempt.status === "needs_reconciliation" && saved?.reason !== "finalization_failed" && !lateOnPaid) return review;
+  const resume = !forceGatewayCheck && attempt.status === "needs_reconciliation" && (saved?.reason === "finalization_failed" || lateOnPaid) && saved &&
     saved.rawAmountRials === attempt.amountRials && typeof saved.resultCode === "number" && [100, provider === "zibal" ? 201 : 101].includes(saved.resultCode) && !!attempt.verifiedRef.trim();
   const verified: PaymentVerifyResult = resume
     ? { success: true, refNumber: attempt.verifiedRef, rawAmountRials: attempt.amountRials, resultCode: Number(saved?.resultCode), paidAt: typeof saved?.paidAt === "string" ? new Date(saved.paidAt) : undefined }
@@ -208,11 +210,22 @@ export async function verifyIntentPayment(
         return { success: false, error: "نشست یا تلاش پرداخت تغییر کرده است" };
       }
       if (payment.status !== "paid" && (payment.status !== "needs_reconciliation" ||
-          payment.rawGatewayResponse?.reason !== "finalization_failed" || payment.verifiedRef !== verified.refNumber ||
+          (payment.rawGatewayResponse?.reason !== "finalization_failed" &&
+           !(payment.rawGatewayResponse?.reason === "late_payment" && fresh.status === "paid" && fresh.orderId)) || payment.verifiedRef !== verified.refNumber ||
           payment.rawGatewayResponse.rawAmountRials !== verified.rawAmountRials || fresh.totalAmount !== payment.amount)) return review;
       if (fresh.status === "paid" && fresh.orderId) {
         const previous = (await tx.select().from(orders).where(eq(orders.id, fresh.orderId)).limit(1))[0];
         if (payment.status !== "paid") {
+          if (payment.orderId || !previous || previous.customerId !== fresh.customerId ||
+              !(await tx.execute(sql`SELECT 1 FROM payment_review_ledger WHERE order_id=${fresh.orderId}
+                AND checkout_intent_id=${id} AND linked AND evidence`)).rows.length) return review;
+          if (await referenceInUse(tx, provider, verified.refNumber!, payment.id)) {
+            await tx.update(paymentAttempts).set({
+              rawGatewayResponse: { ...payment.rawGatewayResponse, reason: "reference_conflict" },
+              updatedAt: new Date(),
+            }).where(eq(paymentAttempts.id, payment.id));
+            return review;
+          }
           await tx.update(paymentAttempts).set({ status: "duplicate_paid", verifiedRef: verified.refNumber, updatedAt: new Date() }).where(eq(paymentAttempts.id, payment.id));
           return { success: false, needsReconciliation: true, error: "پرداخت دوم برای این خرید ثبت شده و نیازمند بررسی و استرداد است" };
         }
