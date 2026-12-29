@@ -26,11 +26,12 @@ export default async function Detail({params}:{params:Promise<{id:string}>}){
   return <main dir="rtl" className="mx-auto max-w-3xl space-y-5 p-5 wrap-anywhere">
     <Link href="/admin/payments">بازگشت به مدیریت پرداخت‌ها</Link>
     <h1 className="text-xl font-bold">جزئیات تراکنش · {states[a.status]||a.status}</h1>
+    {a.reason==="snapshot_invalid" && <p role="alert">اطلاعات سبد اولیه ناسازگار است. شواهد پرداخت حفظ شد و ثبت خودکار سفارش متوقف شده است.</p>}
     <p>{a.provider} · <bdi>{a.track_id}</bdi> · مرجع {a.verified_ref||"نامشخص"} · {BigInt(a.amount).toLocaleString("fa-IR")} تومان</p>
     {a.tracking_code && <p>سفارش {a.tracking_code} · {a.order_status} · {a.payment_status} · {BigInt(a.total_amount).toLocaleString("fa-IR")} تومان</p>}
     <details><summary>سبد خرید اولیه</summary>
       {Array.isArray(a.items)?a.items.map((item:{productName:string;quantity:number;price:number},index:number)=>
-        <p key={index}>{item.productName} · {Number(item.quantity).toLocaleString("fa-IR")} عدد · قیمت واحد {Number(item.price).toLocaleString("fa-IR")} تومان</p>):"سبد اولیه در دسترس نیست"}
+        <p key={index}>{item?.productName} · {Number(item?.quantity).toLocaleString("fa-IR")} عدد · قیمت واحد {Number(item?.price).toLocaleString("fa-IR")} تومان</p>):"سبد اولیه در دسترس نیست"}
     </details>
     <form method="post" action="/api/admin/payments/action" className="flex flex-wrap gap-3 [&>button]:rounded-lg [&>button]:border [&>button]:p-3">
       <input type="hidden" name="id" value={id}/>

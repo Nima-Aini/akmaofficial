@@ -14,6 +14,36 @@ export type CheckoutSnapshot = {
   notes: string; items: OrderItem[];
 };
 
+// Validate the historical snapshot only. Never fetch today's product or tier prices.
+function consistentSnapshot(data:CheckoutSnapshot,total:number):boolean {
+  const positive=(n:unknown):n is number=>typeof n==="number" && Number.isSafeInteger(n) && n>0;
+  if(!data || !["retail","wholesale"].includes(data.orderType) ||
+      !Array.isArray(data.items) || !data.items.length ||
+      ![data.customerName,data.customerAddress,data.customerPhone].every(v=>typeof v==="string" && v.trim()) ||
+      typeof data.postalCode!=="string" || !/^\d{10}$/.test(data.postalCode) ||
+      ![data.customerCity,data.customerProvince,data.notes].every(v=>typeof v==="string")) return false;
+  let sum=0;
+  for(const item of data.items){
+    if(!item || !positive(item.productId) || !positive(item.quantity) || !positive(item.price) ||
+        typeof item.productName!=="string" || !item.productName.trim() ||
+        (item.mode!==undefined && item.mode!==data.orderType) ||
+        (item.selectedQuantity!==undefined && item.selectedQuantity!==item.quantity) ||
+        (item.unitOrPackPrice!==undefined && item.unitOrPackPrice!==item.price)) return false;
+    const line=item.price*item.quantity;
+    if(!positive(line) || (item.lineTotal!==undefined && item.lineTotal!==line)) return false;
+    if(data.orderType==="wholesale"){
+      if(item.packCount!==undefined && item.packCount!==item.quantity) return false;
+      if(item.unitsPerPack!==undefined && !positive(item.unitsPerPack)) return false;
+      if(item.totalUnits!==undefined && (!positive(item.unitsPerPack) ||
+          !positive(item.totalUnits) || item.totalUnits!==item.quantity*item.unitsPerPack)) return false;
+    } else if(item.packCount!==undefined || item.unitsPerPack!==undefined ||
+        (item.totalUnits!==undefined && item.totalUnits!==item.quantity)) return false;
+    sum+=line;
+    if(!positive(sum)) return false;
+  }
+  return sum===total;
+}
+
 function requireDatabase() {
   if (!db) throw new Error("اتصال به پایگاه داده برای پرداخت الزامی است");
   return db;
@@ -191,10 +221,21 @@ export async function verifyIntentPayment(
         return review;
       }
       const data = fresh.orderData as CheckoutSnapshot;
+      if(!consistentSnapshot(data,fresh.totalAmount) ||
+          JSON.stringify(data)!==JSON.stringify(intent.orderData)){
+        await tx.update(paymentAttempts).set({
+          rawGatewayResponse:{...payment.rawGatewayResponse,reason:"snapshot_invalid"},updatedAt:new Date()
+        }).where(eq(paymentAttempts.id,payment.id));
+        return review;
+      }
       const now = verified.paidAt || new Date();
       const trackingCode = `AKM-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
       const order = (await tx.insert(orders).values({
-        ...data, customerId: fresh.customerId, trackingCode, totalAmount: fresh.totalAmount,
+        orderType:data.orderType,items:data.items,customerName:data.customerName,
+        customerPhone:data.customerPhone,customerAddress:data.customerAddress,
+        customerProvince:data.customerProvince,customerCity:data.customerCity,
+        postalCode:data.postalCode,notes:data.notes,
+        customerId: fresh.customerId, trackingCode, totalAmount: fresh.totalAmount,
         status: "pending", paymentStatus: "paid", paymentMethod: "online",
         paymentLink: payment.paymentLink, paymentRefId: verified.refNumber,
         paymentTrackId: trackId, paidAt: now, createdAt: now, updatedAt: now,

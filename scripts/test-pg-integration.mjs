@@ -897,6 +897,48 @@ try {
     assert.equal(messages[0].paymentAttemptId,attempt.id);
   });
 
+  await test("expired wholesale recovery retains original prices, packs, recipient and timestamp",async()=>{
+    const item={productId:product.id,productName:"Original pack",productImage:"/fixture.webp",price:71500,
+      quantity:3,mode:"wholesale",packCount:3,unitsPerPack:8,totalUnits:24,lineTotal:214500,unitOrPackPrice:71500};
+    const snapshot={orderType:"wholesale",customerName:customerA.name,customerPhone:customerA.phone,
+      customerAddress:"تهران خیابان آزادی پلاک ۱۰۰",customerProvince:"تهران",customerCity:"تهران",
+      postalCode:"1234567890",notes:"historical",items:[item]};
+    const {intentId}=await startPaidCheckout(customerA.id,snapshot,214500);
+    const [a]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId,intentId));
+    const paidAt=new Date("2026-10-12T12:15:00Z");
+    await pool.query("UPDATE checkout_intents SET created_at=$2::timestamp-interval '10 minutes',expires_at=$2::timestamp+interval '15 minutes' WHERE id=$1",[intentId,paidAt]);
+    await pool.query("UPDATE payment_attempts SET created_at=$2::timestamp-interval '5 minutes' WHERE id=$1",[a.id,paidAt]);
+    const [current]=await db.select().from(products).where(eq(products.id,product.id));
+    await db.update(products).set({wholesalePrice:888888}).where(eq(products.id,product.id));
+    try {
+      const result=await verifyIntentPayment(intentId,a.trackId,a.provider,async()=>({
+        success:true,resultCode:100,refNumber:"CI-HISTORIC-PACK",rawAmountRials:2145000,paidAt
+      }),false,true);
+      assert.ok(result.success);
+      const [saved]=await db.select().from(orders).where(eq(orders.trackingCode,result.trackingCode));
+      assert.equal(saved.customerId,customerA.id);
+      for(const field of Object.keys(snapshot)) assert.deepEqual(saved[field],snapshot[field]);
+      assert.equal(saved.totalAmount,214500);
+      assert.equal(saved.paidAt.toISOString(),paidAt.toISOString());
+    } finally { await db.update(products).set({wholesalePrice:current.wholesalePrice}).where(eq(products.id,product.id)); }
+  });
+
+  await test("verified payment with inconsistent basket remains visible and cannot replay",async()=>{
+    const snapshot={orderType:"retail",customerName:customerA.name,customerPhone:customerA.phone,
+      customerAddress:"تهران خیابان آزادی پلاک ۱۰۰",customerProvince:"تهران",customerCity:"تهران",
+      postalCode:"1234567890",notes:"",items:[{productId:product.id,productName:product.name,productImage:"/fixture.webp",quantity:1,price:100000,mode:"retail"}]};
+    const {intentId}=await startPaidCheckout(customerA.id,snapshot,100000);
+    const [a]=await db.select().from(paymentAttempts).where(eq(paymentAttempts.checkoutIntentId,intentId));
+    await pool.query("UPDATE checkout_intents SET order_data=jsonb_set(order_data,'{items,0,quantity}','2') WHERE id=$1",[intentId]);
+    const check=fn=>verifyIntentPayment(intentId,a.trackId,a.provider,fn);
+    const result=await check(async()=>({success:true,resultCode:100,refNumber:"CI-BASKET",rawAmountRials:1000000}));
+    assert.ok(result.needsReconciliation);
+    assert.ok((await check(()=>{throw new Error("unexpected verification");})).needsReconciliation);
+    const {rows:[row]}=await pool.query("SELECT evidence,reason,order_id,verified_ref FROM payment_review_ledger WHERE id=$1",[a.id]);
+    assert.deepEqual(row,{evidence:true,reason:"snapshot_invalid",order_id:null,verified_ref:"CI-BASKET"});
+    assert.equal((await pool.query("SELECT 1 FROM payment_current_issues WHERE subject='attempt' AND subject_id=$1",[a.id])).rowCount,1);
+  });
+
   await test("application writes prove no memory fallback", async () => {
     assert.ok((await db.select().from(orders)).length); assert.ok((await db.select().from(paymentAttempts)).length);
     assert.ok((await db.select().from(customerUsers)).length); assert.ok((await db.select().from(settings)).length); assert.ok((await db.select().from(products)).length);
