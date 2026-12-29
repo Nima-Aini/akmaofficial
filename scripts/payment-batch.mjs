@@ -76,6 +76,10 @@ export async function runPaymentBatch(client,{apply=false,verify,attemptId=null}
           OR (c.subject='order' AND a.order_id=c.subject_id)))),
     closed AS (
       UPDATE payment_incidents p SET resolved_at=now() WHERE resolved_at IS NULL
+      AND (p.subject='worker' OR EXISTS (
+        SELECT 1 FROM payment_attempts a JOIN checkout_intents i ON i.id=a.checkout_intent_id
+        WHERE i.recovery_v1 IS TRUE AND ((p.subject='attempt' AND a.id=p.subject_id)
+          OR (p.subject='order' AND a.order_id=p.subject_id))))
       AND NOT EXISTS (SELECT 1 FROM current_issues c WHERE
         (c.subject,c.subject_id,c.kind)=(p.subject,p.subject_id,p.kind))
     )
