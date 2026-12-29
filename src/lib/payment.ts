@@ -10,7 +10,7 @@ import { assertMemoryStoreAllowed, db } from "@/db";
 import { orders, paymentAttempts, type OrderRow, type PaymentAttemptRow } from "@/db/schema";
 import { and, eq, ne } from "drizzle-orm";
 import { getMemoryStore, getMemoryPaymentAttempts, getOrderByTrackingCode } from "./store";
-import { enqueueOrderSms } from "./sms-outbox";
+import { enqueueOrderSms, scheduleCommittedPaymentSms } from "./sms-outbox";
 
 function integrationMockEnabled(): boolean {
   if (process.env.AKMA_INTEGRATION_TEST !== "1") return false;
@@ -885,6 +885,7 @@ export async function processOrderPaymentVerification(
 
         if (freshAttempt.orderId!==freshOrder.id || freshAttempt.trackId!==cleanTrackId ||
             freshAttempt.provider!==attempt!.provider || freshOrder.totalAmount!==order.totalAmount ||
+            freshAttempt.amount!==freshOrder.totalAmount || freshAttempt.amountRials!==verifyRes.rawAmountRials ||
             freshAttempt.status==="paid" || freshAttempt.status==="duplicate_paid" || freshAttempt.status==="needs_reconciliation") {
           return {success:false,needsReconciliation:true,error:"تراکنش نیازمند بررسی است"};
         }
@@ -900,7 +901,7 @@ export async function processOrderPaymentVerification(
           .set({
             status: "paid",
             verifiedRef: verifiedRefNumber,
-            rawGatewayResponse: safeGatewayMetadata(verifyRes),
+            rawGatewayResponse: { ...safeGatewayMetadata(verifyRes), smsPending: freshOrder.status !== "cancelled" },
             updatedAt: now,
           })
           .where(eq(paymentAttempts.id, freshAttempt.id));
@@ -916,9 +917,7 @@ export async function processOrderPaymentVerification(
           })
           .where(eq(orders.id, freshOrder.id));
 
-        if (freshOrder.status !== "cancelled") {
-          await enqueueOrderSms(tx, "payment_success", { ...freshOrder, paymentStatus: "paid" }, `payment-success:${freshOrder.id}`, freshAttempt.id);
-        }
+
 
         return {
           success: true,
@@ -929,6 +928,7 @@ export async function processOrderPaymentVerification(
         };
       });
 
+      if (txResult.success && !txResult.alreadyPaid) await scheduleCommittedPaymentSms(attempt.id);
       return txResult;
     } catch {
       console.error("Payment verification transaction failed");

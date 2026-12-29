@@ -873,6 +873,30 @@ try {
     });
   }
 
+  await test("legacy payment survives unavailable outbox and two concurrent repairs enqueue once",async()=>{
+    const [order]=await db.insert(orders).values(orderValues(customerA,"AKM-LEGACY-OUTBOX")).returning();
+    const [attempt]=await db.insert(paymentAttempts).values({orderId:order.id,provider:"zibal",trackId:"LEGACY-OUTBOX",amount:100000,amountRials:1000000}).returning();
+    const current=async()=> (await db.select().from(paymentAttempts).where(eq(paymentAttempts.id,attempt.id)))[0];
+    const queued=async()=>db.select().from(smsNotifications).where(eq(smsNotifications.orderId,order.id));
+    await pool.query("ALTER TABLE sms_notifications ADD CONSTRAINT test_legacy_sms CHECK (payment_attempt_id IS DISTINCT FROM "+Number(attempt.id)+") NOT VALID");
+    try {
+      const result=await processOrderPaymentVerification(order.trackingCode,attempt.trackId,async()=>({
+        success:true,resultCode:100,refNumber:"LEGACY-SAFE",rawAmountRials:1000000
+      }),"zibal");
+      assert.ok(result.success);
+      assert.equal((await current()).rawGatewayResponse.smsPending,true);
+      assert.equal((await current()).verifiedRef,"LEGACY-SAFE");
+      assert.equal((await queued()).length,0);
+      assert.equal((await db.select().from(orders).where(eq(orders.id,order.id)))[0].paymentStatus,"paid");
+    } finally { await pool.query("ALTER TABLE sms_notifications DROP CONSTRAINT test_legacy_sms"); }
+    await Promise.all([repairPaidSms(attempt.id),repairPaidSms(attempt.id)]);
+    assert.equal((await current()).rawGatewayResponse.smsPending,false);
+    const messages=await queued();
+    assert.equal(messages.length,1);
+    assert.equal(messages[0].bodyId,556154);
+    assert.equal(messages[0].paymentAttemptId,attempt.id);
+  });
+
   await test("application writes prove no memory fallback", async () => {
     assert.ok((await db.select().from(orders)).length); assert.ok((await db.select().from(paymentAttempts)).length);
     assert.ok((await db.select().from(customerUsers)).length); assert.ok((await db.select().from(settings)).length); assert.ok((await db.select().from(products)).length);

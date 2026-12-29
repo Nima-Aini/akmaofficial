@@ -4,7 +4,8 @@ import { db } from "@/db";
 import { checkoutIntents, orders, paymentAttempts, type OrderItem } from "@/db/schema";
 import { and, eq, sql } from "drizzle-orm";
 import { createPayment, getConfiguredPaymentProvider, verifyPayment, tomansToRials, type PaymentProvider, type PaymentVerifyResult } from "./payment";
-import { enqueueOrderSms } from "./sms-outbox";
+import { scheduleCommittedPaymentSms } from "./sms-outbox";
+export { repairPaidSms } from "./sms-outbox";
 
 export type CheckoutSnapshot = {
   orderType: "retail" | "wholesale";
@@ -166,7 +167,7 @@ export async function verifyIntentPayment(
         }).where(eq(paymentAttempts.id, row.id));
       });
     }
-    return await database.transaction(async (tx: any) => {
+    const result = await database.transaction(async (tx: any) => {
       // Lock the parent first: concurrent callbacks for different attempts serialize here.
       const fresh = (await tx.select().from(checkoutIntents).where(eq(checkoutIntents.id, id)).for("update").limit(1))[0];
       const payment = (await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, attempt.id)).for("update").limit(1))[0];
@@ -199,21 +200,17 @@ export async function verifyIntentPayment(
         paymentTrackId: trackId, paidAt: now, createdAt: now, updatedAt: now,
       }).returning())[0];
       const settlement = {
+        smsPending: true,
         resultCode: verified.resultCode, rawAmountRials: verified.rawAmountRials,
         paidAt: verified.paidAt?.toISOString(),
         finalizedBy: forceGatewayCheck ? "admin" : automatic ? "worker" : resume ? "resumed" : "callback",
       };
       await tx.update(paymentAttempts).set({ status: "paid", orderId: order.id, verifiedRef: verified.refNumber, rawGatewayResponse: settlement, updatedAt: now }).where(eq(paymentAttempts.id, payment.id));
       await tx.update(checkoutIntents).set({ status: "paid", orderId: order.id, updatedAt: now }).where(eq(checkoutIntents.id, id));
-      try {
-        await tx.transaction((nested: any) => enqueueOrderSms(nested, "payment_success", order, `payment-success:${order.id}`, payment.id));
-      } catch {
-        await tx.update(paymentAttempts).set({
-          rawGatewayResponse: { ...settlement, smsPending: true },
-        }).where(eq(paymentAttempts.id, payment.id));
-      }
       return { success: true, trackingCode, refNumber: verified.refNumber };
     });
+    if (result.success) await scheduleCommittedPaymentSms(attempt.id);
+    return result;
   } catch {
     // The attempt stays recoverable; a verified payment is never silently discarded.
     console.error("Paid checkout finalization requires reconciliation");
@@ -223,16 +220,3 @@ export async function verifyIntentPayment(
   }
 }
 
-export async function repairPaidSms(id: number) {
-  return requireDatabase().transaction(async (tx: any) => {
-    const [payment] = await tx.select().from(paymentAttempts).where(eq(paymentAttempts.id, id)).for("update");
-    if (!payment?.orderId || payment.status !== "paid" || payment.rawGatewayResponse?.smsPending !== true) return;
-    const [order] = await tx.select().from(orders).where(eq(orders.id, payment.orderId));
-    if (!order || order.paymentStatus !== "paid" || order.paymentRefId !== payment.verifiedRef ||
-        order.paymentTrackId !== payment.trackId || order.totalAmount !== payment.amount) throw new Error("SMS order mismatch");
-    await enqueueOrderSms(tx, "payment_success", order, `payment-success:${order.id}`, payment.id);
-    await tx.update(paymentAttempts).set({
-      rawGatewayResponse: { ...payment.rawGatewayResponse, smsPending: false }, updatedAt: new Date(),
-    }).where(eq(paymentAttempts.id, id));
-  });
-}
